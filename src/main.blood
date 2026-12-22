@@ -35,12 +35,16 @@ priv fn mbs_100(n_bytes: u64, ns: u64) -> u64 {
 
 /// FNV-1a 64-bit hash of token IDs (matches `tokbench` parity verification).
 @overflow(wrap)
-priv fn fnv1a_tokens(ids: [u32]) -> u64 {
-    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+priv fn fnv1a_tokens_step(seed: u64, ids: [u32]) -> u64 {
+    let h: u64 = seed
     for i in 0u64..ids.len {
         h = (h ^ ids[i].to_u64()) * 0x0000_0100_0000_01B3u64
     }
     h
+}
+
+priv fn fnv1a_tokens(ids: [u32]) -> u64 {
+    fnv1a_tokens_step(0xCBF2_9CE4_8422_2325u64, ids)
 }
 
 priv fn read_stdin_all() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -146,8 +150,11 @@ priv fn cmd_bench_batch(enc_name: str, vocab_path: str, jsonl_path: str, iters: 
     }
     let w: Vec<Vec<u32>> = tok.encode_ordinary_batch(docs.view_of())
     let total_toks: u64 = 0u64
+    let batch_hash: u64 = 0xCBF2_9CE4_8422_2325u64
     for i in 0u64..w.len() {
-        total_toks += w[i].len()
+        let row: [u32] = w[i].view_of()
+        total_toks += row.len
+        batch_hash = fnv1a_tokens_step(batch_hash, row)
     }
 
     let times: Vec<u64> = Vec.with_capacity<u64>(iters)
@@ -163,7 +170,8 @@ priv fn cmd_bench_batch(enc_name: str, vocab_path: str, jsonl_path: str, iters: 
     let med_ns: u64 = times[iters / 2u64]
     let med_s: str = fmt_fixed2(mbs_100(total_bytes, med_ns))
     let best_s: str = fmt_fixed2(mbs_100(total_bytes, best_ns))
-    write_line("encoding=$enc_name mode=batch_mt docs=${docs.len()} bytes=$total_bytes tokens=$total_toks med=${med_s}MB/s best=${best_s}MB/s") catch {
+    let hash_hex: str = std.text.fmt_hex_u64_upper(batch_hash, 16u64)
+    write_line("encoding=$enc_name mode=batch_mt docs=${docs.len()} bytes=$total_bytes tokens=$total_toks fnv1a=$hash_hex med=${med_s}MB/s best=${best_s}MB/s") catch {
         std.sys.IoError { .. } => return 1u8
     }
     0u8

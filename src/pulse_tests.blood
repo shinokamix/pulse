@@ -129,3 +129,23 @@ test "property: decode(encode(text)) == text for arbitrary generated inputs incl
     let roundtrip: str = tok.decode(ids.view_of())?
     assert roundtrip == text
 }
+
+test "encode_ordinary_batch matches sequential encode_ordinary across >32 distinct docs" {
+    let vocab_text: str = make_mini_tiktoken()
+    let tok: Tokenizer = load_tiktoken_bytes(vocab_text, .Cl100k, [])?
+    let docs: Vec<str> = []
+    for i in 0u64..80u64 {
+        docs.push("doc_${i}: hello world ${i * 7u64}!")
+    }
+    let batch: Vec<Vec<u32>> = provide { std.tasks.PoolTasks } {
+        tok.encode_ordinary_batch(docs.view_of())
+    }
+    assert batch.len() == docs.len()
+    for i in 0u64..docs.len() {
+        let seq: Vec<u32> = tok.encode_ordinary(docs[i])
+        assert batch[i].len() == seq.len()
+        for j in 0u64..seq.len() {
+            assert batch[i][j] == seq[j]
+        }
+    }
+}
