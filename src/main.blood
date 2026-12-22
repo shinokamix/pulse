@@ -3,7 +3,7 @@
 ///   pulse count       <encoding> <vocab_path> [text_file]
 ///   pulse encode      <encoding> <vocab_path> [--special] [text_file]
 ///   pulse decode      <encoding> <vocab_path> <comma_or_json_ids>
-///   pulse bench       <encoding> <vocab_path> <text_file> [iters] [--uncached]
+///   pulse bench       <encoding> <vocab_path> <text_file> [iters] [--uncached] [--cold]
 ///   pulse bench-batch <encoding> <vocab_path> <jsonl_file> [iters]
 namespace pulse
 
@@ -33,6 +33,16 @@ priv fn mbs_100(n_bytes: u64, ns: u64) -> u64 {
     (n_bytes * 95367u64) / ns
 }
 
+/// FNV-1a 64-bit hash of token IDs (matches `tokbench` parity verification).
+@overflow(wrap)
+priv fn fnv1a_tokens(ids: [u32]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0u64..ids.len {
+        h = (h ^ ids[i].to_u64()) * 0x0000_0100_0000_01B3u64
+    }
+    h
+}
+
 priv fn read_stdin_all() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     while std.sys.Stdio.read_in(mut b)? > 0u64 {}
@@ -53,7 +63,11 @@ priv fn load_or_err(vocab_path: str, enc_name: str) -> Option<Tokenizer> needs {
     .Some(move tok)
 }
 
-priv fn cmd_bench(enc_name: str, vocab_path: str, corpus_path: str, iters: u64, use_cache: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_bench(enc_name: str, vocab_path: str, corpus_path: str, iters: u64, use_cache: bool, cold_cache: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if iters == 0u64 {
+        eprintln_safe("error: iters must be >= 1")
+        return 2u8
+    }
     let t0: u64 = std.perf.now_ns()
     let .Some(tok) = load_or_err(vocab_path, enc_name) else { return 1u8 }
     let load_ns: u64 = std.perf.now_ns() - t0
@@ -76,33 +90,41 @@ priv fn cmd_bench(enc_name: str, vocab_path: str, corpus_path: str, iters: u64, 
     let out: Vec<u32> = Vec.with_capacity<u32>((n_bytes >> 2u64) + 64u64)
     tok.encode_ordinary_into(bytes, mut scratch, mut out)
     let n_tokens: u64 = out.len()
+    let checksum: u64 = fnv1a_tokens(out.view_of())
 
-    let best_ns: u64 = std.u64.MAX
-    let sum_ns: u64 = 0u64
+    let times: Vec<u64> = Vec.with_capacity<u64>(iters)
     let allocs_before: u64 = std.perf.heap_allocs()
     for _ in 0u64..iters {
         out.clear()
+        if cold_cache {
+            scratch.clear_cache()
+        }
         let s0: u64 = std.perf.now_ns()
         tok.encode_ordinary_into(bytes, mut scratch, mut out)
         let dt: u64 = std.perf.now_ns() - s0
-        if dt < best_ns {
-            best_ns = dt
-        }
-        sum_ns += dt
+        times.push(dt)
     }
     let hot_allocs: u64 = std.perf.heap_allocs() - allocs_before
-    let avg_ns: u64 = sum_ns / iters
-    let mode: str = if use_cache { "cached" } else { "uncached" }
-    let avg_s: str = fmt_fixed2(mbs_100(n_bytes, avg_ns))
-    let best_s: str = fmt_fixed2(mbs_100(n_bytes, best_ns))
+    times.sort()
+    let best_ns: u64 = times[0u64]
+    let med_ns: u64 = times[iters / 2u64]
 
-    write_line("encoding=$enc_name mode=$mode load=${load_ms_10 / 10u64}.${load_ms_10 % 10u64}ms bytes=$n_bytes tokens=$n_tokens hot_allocs=$hot_allocs avg=${avg_s}MB/s best=${best_s}MB/s") catch {
+    let mode: str = if !use_cache { "uncached" } else if cold_cache { "cold" } else { "warm" }
+    let med_s: str = fmt_fixed2(mbs_100(n_bytes, med_ns))
+    let best_s: str = fmt_fixed2(mbs_100(n_bytes, best_ns))
+    let hash_hex: str = std.text.fmt_hex_u64_upper(checksum, 16u64)
+
+    write_line("encoding=$enc_name mode=$mode load=${load_ms_10 / 10u64}.${load_ms_10 % 10u64}ms bytes=$n_bytes tokens=$n_tokens fnv1a=$hash_hex hot_allocs=$hot_allocs med=${med_s}MB/s best=${best_s}MB/s") catch {
         std.sys.IoError { .. } => return 1u8
     }
     0u8
 }
 
 priv fn cmd_bench_batch(enc_name: str, vocab_path: str, jsonl_path: str, iters: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if iters == 0u64 {
+        eprintln_safe("error: iters must be >= 1")
+        return 2u8
+    }
     let .Some(tok) = load_or_err(vocab_path, enc_name) else { return 1u8 }
     let raw: str = std.sys.Fs.read_text(jsonl_path) catch {
         std.sys.IoError { .. } => { eprintln_safe("error: jsonl read"); return 1u8 }
@@ -128,22 +150,20 @@ priv fn cmd_bench_batch(enc_name: str, vocab_path: str, jsonl_path: str, iters: 
         total_toks += w[i].len()
     }
 
-    let best_ns: u64 = std.u64.MAX
-    let sum_ns: u64 = 0u64
+    let times: Vec<u64> = Vec.with_capacity<u64>(iters)
     for _ in 0u64..iters {
         let s0: u64 = std.perf.now_ns()
         let res: Vec<Vec<u32>> = tok.encode_ordinary_batch(docs.view_of())
         let dt: u64 = std.perf.now_ns() - s0
         let _ = res.len()
-        if dt < best_ns {
-            best_ns = dt
-        }
-        sum_ns += dt
+        times.push(dt)
     }
-    let avg_ns: u64 = sum_ns / iters
-    let avg_s: str = fmt_fixed2(mbs_100(total_bytes, avg_ns))
+    times.sort()
+    let best_ns: u64 = times[0u64]
+    let med_ns: u64 = times[iters / 2u64]
+    let med_s: str = fmt_fixed2(mbs_100(total_bytes, med_ns))
     let best_s: str = fmt_fixed2(mbs_100(total_bytes, best_ns))
-    write_line("encoding=$enc_name mode=batch_mt docs=${docs.len()} bytes=$total_bytes tokens=$total_toks avg=${avg_s}MB/s best=${best_s}MB/s") catch {
+    write_line("encoding=$enc_name mode=batch_mt docs=${docs.len()} bytes=$total_bytes tokens=$total_toks med=${med_s}MB/s best=${best_s}MB/s") catch {
         std.sys.IoError { .. } => return 1u8
     }
     0u8
@@ -201,6 +221,10 @@ priv fn cmd_decode(enc_name: str, vocab_path: str, raw_ids: str) -> u8 needs { s
         }
         let val: u64 = 0u64
         while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+            if val > MAX_TOKEN_ID / 10u64 + 1u64 {
+                eprintln_safe("error: token id out of range")
+                return 2u8
+            }
             val = val * 10u64 + (bytes[i] - '0').to_u64()
             i += 1u64
         }
@@ -230,14 +254,20 @@ pub fn main() -> u8 {
         let vocab_path: str = args[2u64]
         if cmd == "bench" {
             if args.len() < 4u64 {
-                eprintln_safe("usage: pulse bench <encoding> <vocab_path> <corpus_path> [iters] [--uncached]")
+                eprintln_safe("usage: pulse bench <encoding> <vocab_path> <corpus_path> [iters] [--uncached] [--cold]")
                 return 2u8
             }
             let iters: u64 = 7u64
             let use_cache: bool = true
+            let cold_cache: bool = false
             for i in 4u64..args.len() {
                 if args[i] == "--uncached" {
                     use_cache = false
+                } else if args[i] == "--cold" {
+                    cold_cache = true
+                } else if args[i].starts_with("--") {
+                    eprintln_safe("error: unknown flag: ${args[i]}")
+                    return 2u8
                 } else {
                     iters = std.num.parse_u64(args[i]) catch {
                         std.Malformed { .. } | std.Overflow { .. } => {
@@ -247,7 +277,7 @@ pub fn main() -> u8 {
                     }
                 }
             }
-            return cmd_bench(enc_name, vocab_path, args[3u64], iters, use_cache)
+            return cmd_bench(enc_name, vocab_path, args[3u64], iters, use_cache, cold_cache)
         }
         if cmd == "bench-batch" {
             if args.len() < 4u64 {
@@ -272,6 +302,9 @@ pub fn main() -> u8 {
             for i in 3u64..args.len() {
                 if args[i] == "--special" {
                     use_special = true
+                } else if args[i].starts_with("--") {
+                    eprintln_safe("error: unknown flag: ${args[i]}")
+                    return 2u8
                 } else {
                     file_opt = .Some(args[i].clone())
                 }

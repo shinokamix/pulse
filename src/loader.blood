@@ -1,6 +1,9 @@
 /// Loaders for `.tiktoken` vocabularies (pure in-memory + effectful `std.sys.Fs`).
 namespace pulse
 
+/// Maximum allowed token ID (16,777,215 -> caps decode table to 64 MiB against untrusted vocab OOM DoS).
+pub const MAX_TOKEN_ID: u64 = 16_777_215u64
+
 @derive(Copy, Eq, Show)
 pub enum LoadError {
     BadFormat
@@ -44,6 +47,9 @@ pub fn pretok_kind_for(name: str) -> PreTokKind fails { LoadError } {
     if name == "qwen2" || name == "qwen2.5" {
         return .Qwen2
     }
+    if name == "llama3" {
+        return .Llama3
+    }
     fail .UnknownEncoding
 }
 
@@ -81,7 +87,7 @@ pub fn load_tiktoken_bytes(
         }
         pos += 1u64 // skip space
 
-        // Parse decimal u32 rank directly without allocating a string
+        // Parse decimal u32 rank directly with overflow & DoS ceiling checks
         let rank: u64 = 0u64
         let digits: u64 = 0u64
         while pos < n && data[pos] != '\n' && data[pos] != '\r' {
@@ -89,20 +95,32 @@ pub fn load_tiktoken_bytes(
             if ch < '0' || ch > '9' {
                 fail .InvalidRank
             }
+            if rank > MAX_TOKEN_ID / 10u64 + 1u64 {
+                fail .InvalidRank
+            }
             rank = rank * 10u64 + (ch - '0').to_u64()
+            if rank > MAX_TOKEN_ID {
+                fail .InvalidRank
+            }
             digits += 1u64
             pos += 1u64
         }
-        if digits == 0u64 || rank > 0xFFFF_FFFEu64 {
+        if digits == 0u64 {
             fail .InvalidRank
         }
 
         // Decode base64 token into stack buffer (fast path) or Vec (if > 512B)
         let b64_slice: [u8] = data[b64_start..b64_end]
+        if b64_slice.len == 0u64 {
+            fail .BadFormat
+        }
         let off: u32 = pool.len().to_u32()
         let max_dec: u64 = ((b64_slice.len + 3u64) / 4u64) * 3u64
         if max_dec <= 512u64 {
             let dlen: u64 = std.enc.base64_decode_into(b64_slice, .Standard, mut decode_buf) catch { std.Malformed { .. } => fail .InvalidBase64 }
+            if dlen == 0u64 {
+                fail .BadFormat
+            }
             for k in 0u64..dlen {
                 pool.push(decode_buf[k])
             }
@@ -112,6 +130,9 @@ pub fn load_tiktoken_bytes(
         } else {
             let dec: Vec<u8> = std.enc.base64_decode_vec(b64_slice, .Standard) catch { std.Malformed { .. } => fail .InvalidBase64 }
             let dlen: u64 = dec.len()
+            if dlen == 0u64 || dlen > 65535u64 {
+                fail .BadFormat
+            }
             for k in 0u64..dlen {
                 pool.push(dec[k])
             }

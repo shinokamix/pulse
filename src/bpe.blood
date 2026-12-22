@@ -5,15 +5,15 @@
 /// - O(1) L2-resident 256x256 byte-pair rank grid (`byte_pair_ranks`, 256 KiB) eliminating hashing on all 2-byte lookups & BPE init.
 /// - Inline `u64` open-addressed hash table (`fast_keys`/`fast_ranks`) for tokens 3..=7 bytes (zero `pool` indirection!).
 /// - Flat open-addressed hash table (`slots`) for longer tokens (>= 8 bytes) with zero-allocation slice lookup.
-/// - L2-resident direct-mapped pre-token cache (2048 slots, up to 31-byte keys -> covers Cyrillic/CJK/long identifiers!, 0 heap allocations).
+/// - Direct-mapped 64B cache-line pre-token cache (16,384 slots, up to 31-byte keys, 0 heap allocations).
 /// - Monomorphic per-encoding hot loops (minimizing register spills and L1I pressure).
 /// - Multi-threaded chunked batch encoding via `std.tasks.par_for_chunks_mut` (1 Scratch per core).
 namespace pulse
 
 pub const NO_RANK: u32 = 0xFFFF_FFFFu32
 priv const EMPTY_SLOT: u32 = 0xFFFF_FFFFu32
-priv const CACHE_SIZE: u64 = 4096u64
-priv const CACHE_MASK: u64 = 4095u64
+priv const CACHE_SIZE: u64 = 16384u64
+priv const CACHE_MASK: u64 = 16383u64
 priv const CACHE_MAX_KEY: u64 = 31u64
 priv const CACHE_MAX_TOKS: u64 = 7u64
 
@@ -63,8 +63,14 @@ pub fn Scratch.new() -> Scratch {
     Scratch.with_cache(true)
 }
 
-pub fn Scratch.uncached() -> Scratch {
-    Scratch.with_cache(false)
+pub fn Scratch.clear_cache(mut s: Scratch) {
+    if s.cache_enabled {
+        let empty: CacheEntry = empty_cache_entry()
+        let n: u64 = s.cache.len()
+        for i in 0u64..n {
+            s.cache[i] = empty
+        }
+    }
 }
 
 pub fn Scratch.with_cache(enable_cache: bool) -> Scratch {
@@ -140,7 +146,7 @@ priv fn pack_le7(data: [u8], start: u64, len: u64) -> u64 {
 
 @inline
 @overflow(wrap)
-pub fn hash_long(data: [u8], start: u64, len: u64) -> u64 {
+priv fn hash_long(data: [u8], start: u64, len: u64) -> u64 {
     std.hash.wyhash(data[start..(start + len)], 0x517C_C1B7_2722_0A95u64)
 }
 
@@ -827,6 +833,7 @@ pub fn Tokenizer.encode_ordinary_into(
 ) {
     match tok.kind {
         .Cl100k => encode_loop_cl100k(tok, bytes, mut scratch, mut out, 3u64, true),
+        .Llama3 => encode_loop_cl100k(tok, bytes, mut scratch, mut out, 3u64, false),
         .Qwen2 => encode_loop_cl100k(tok, bytes, mut scratch, mut out, 1u64, false),
         .O200k => encode_loop_o200k(tok, bytes, mut scratch, mut out),
         .R50k => encode_loop_r50k(tok, bytes, mut scratch, mut out),
@@ -842,6 +849,8 @@ pub fn Tokenizer.encode_ordinary(tok: Tokenizer, text: str) -> Vec<u32> {
     move out
 }
 
+/// Finds the earliest occurrence of any special token at or after `from`,
+/// breaking ties at the same offset in favor of the longest matching special token.
 priv fn find_next_special(tok: Tokenizer, bytes: [u8], from: u64) -> (u64, u64, u32) {
     let n: u64 = bytes.len
     let best_pos: u64 = n
@@ -851,17 +860,20 @@ priv fn find_next_special(tok: Tokenizer, bytes: [u8], from: u64) -> (u64, u64, 
     for si in 0u64..n_spec {
         let sb: [u8] = tok.specials[si].text
         let slen: u64 = sb.len
-        if slen == 0u64 || from + slen > best_pos + slen {
+        if slen == 0u64 || from + slen > n {
             continue
         }
         let first_b: u8 = sb[0u64]
-        let limit: u64 = if best_pos < n { best_pos } else { n }
+        let max_start: u64 = n - slen
+        let limit: u64 = if best_pos < max_start { best_pos } else { max_start }
         let p: u64 = from
-        while p + slen <= n && p < limit {
+        while p <= limit {
             if bytes[p] == first_b && slice_eq(bytes, p, sb, 0u64, slen) {
-                best_pos = p
-                best_len = slen
-                best_id = tok.specials[si].id
+                if p < best_pos || (p == best_pos && slen > best_len) {
+                    best_pos = p
+                    best_len = slen
+                    best_id = tok.specials[si].id
+                }
                 break
             }
             p += 1u64
@@ -870,15 +882,17 @@ priv fn find_next_special(tok: Tokenizer, bytes: [u8], from: u64) -> (u64, u64, 
     (best_pos, best_len, best_id)
 }
 
-/// Encodes `text` recognizing all configured special tokens.
-pub fn Tokenizer.encode_with_special(tok: Tokenizer, text: str) -> Vec<u32> {
-    let bytes: [u8] = text
+/// Encodes `bytes` recognizing all configured special tokens, reusing `scratch` and `out`.
+pub fn Tokenizer.encode_with_special_into(
+    tok: Tokenizer,
+    bytes: [u8],
+    mut scratch: Scratch,
+    mut out: Vec<u32>,
+) {
     let n: u64 = bytes.len
-    let out: Vec<u32> = Vec.with_capacity<u32>((n >> 2u64) + 16u64)
-    let scratch: Scratch = Scratch.with_cache(n >= 4096u64)
     if tok.specials.is_empty() {
         tok.encode_ordinary_into(bytes, mut scratch, mut out)
-        return move out
+        return
     }
     let pos: u64 = 0u64
     while pos < n {
@@ -893,6 +907,14 @@ pub fn Tokenizer.encode_with_special(tok: Tokenizer, text: str) -> Vec<u32> {
             break
         }
     }
+}
+
+/// Encodes `text` recognizing all configured special tokens.
+pub fn Tokenizer.encode_with_special(tok: Tokenizer, text: str) -> Vec<u32> {
+    let bytes: [u8] = text
+    let out: Vec<u32> = Vec.with_capacity<u32>((bytes.len >> 2u64) + 16u64)
+    let scratch: Scratch = Scratch.with_cache(bytes.len >= 4096u64)
+    tok.encode_with_special_into(bytes, mut scratch, mut out)
     move out
 }
 

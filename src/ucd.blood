@@ -776,7 +776,8 @@ pub fn is_num_cat(c: u8) -> bool {
 }
 
 /// Decodes one UTF-8 scalar at `bytes[pos..]` and returns `(codepoint, byte_len)`.
-/// Assumes `pos < bytes.len` and valid UTF-8 (gracefully steps 1 byte on malformed bytes).
+/// Strictly validates continuation bytes, overlong forms, and surrogate/range bounds;
+/// steps 1 byte returning `U+FFFD` on any malformed byte so following valid ASCII is never swallowed.
 @inline
 pub fn decode_utf8(bytes: [u8], pos: u64) -> (u32, u64) {
     let b0: u8 = bytes[pos]
@@ -784,29 +785,44 @@ pub fn decode_utf8(bytes: [u8], pos: u64) -> (u32, u64) {
         return (b0.to_u32(), 1u64)
     }
     let n: u64 = bytes.len
+    // 0x80..0xC1 are stray continuation bytes or overlong 2-byte leads
+    if b0 < 0xC2u8 {
+        return (0xFFFDu32, 1u64)
+    }
     if b0 < 0xE0u8 {
         if pos + 1u64 < n {
-            let b1: u32 = bytes[pos + 1u64].to_u32()
-            let cp: u32 = ((b0.to_u32() & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32)
-            return (cp, 2u64)
+            let b1: u8 = bytes[pos + 1u64]
+            if (b1 & 0xC0u8) == 0x80u8 {
+                let cp: u32 = ((b0.to_u32() & 0x1Fu32) << 6u32) | (b1.to_u32() & 0x3Fu32)
+                return (cp, 2u64)
+            }
         }
         return (0xFFFDu32, 1u64)
     }
     if b0 < 0xF0u8 {
         if pos + 2u64 < n {
-            let b1: u32 = bytes[pos + 1u64].to_u32()
-            let b2: u32 = bytes[pos + 2u64].to_u32()
-            let cp: u32 = ((b0.to_u32() & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32)
-            return (cp, 3u64)
+            let b1: u8 = bytes[pos + 1u64]
+            let b2: u8 = bytes[pos + 2u64]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+                let cp: u32 = ((b0.to_u32() & 0x0Fu32) << 12u32) | ((b1.to_u32() & 0x3Fu32) << 6u32) | (b2.to_u32() & 0x3Fu32)
+                // Reject overlong (< 0x800) and UTF-16 surrogates (0xD800..0xDFFF)
+                if cp >= 0x800u32 && (cp < 0xD800u32 || cp > 0xDFFFu32) {
+                    return (cp, 3u64)
+                }
+            }
         }
         return (0xFFFDu32, 1u64)
     }
-    if pos + 3u64 < n {
-        let b1: u32 = bytes[pos + 1u64].to_u32()
-        let b2: u32 = bytes[pos + 2u64].to_u32()
-        let b3: u32 = bytes[pos + 3u64].to_u32()
-        let cp: u32 = ((b0.to_u32() & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32) | ((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32)
-        return (cp, 4u64)
+    if b0 <= 0xF4u8 && pos + 3u64 < n {
+        let b1: u8 = bytes[pos + 1u64]
+        let b2: u8 = bytes[pos + 2u64]
+        let b3: u8 = bytes[pos + 3u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0.to_u32() & 0x07u32) << 18u32) | ((b1.to_u32() & 0x3Fu32) << 12u32) | ((b2.to_u32() & 0x3Fu32) << 6u32) | (b3.to_u32() & 0x3Fu32)
+            if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                return (cp, 4u64)
+            }
+        }
     }
     (0xFFFDu32, 1u64)
 }

@@ -1,11 +1,10 @@
-/// Blood-native tests: unit tests, MemFs typed-effect test, property-based roundtrip
-/// test with automatic shrinking (`std.Tape`), and `@budget(max_heap_allocs: 0)` proof.
+/// Blood-native tests: typed effects (MemFs), `@budget(max_heap_allocs: 0)` proof,
+/// `std.Tape` property-based tests, o200k Branch 1/2 parity, malformed UTF-8, longest-match
+/// special tokens, and untrusted vocab DoS/overflow hardening.
 namespace pulse
 
-/// Builds a tiny valid byte-level BPE `.tiktoken` vocabulary in memory (all 256 bytes + common merges).
 priv fn make_mini_tiktoken() -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
-    // Add all 256 single-byte tokens as ranks 0..255
     let one: [u8; 1] = [0u8]
     for i in 0u64..256u64 {
         one[0u64] = i.to_u8()
@@ -15,7 +14,6 @@ priv fn make_mini_tiktoken() -> str {
         b.push_u64(i)
         b.push_byte('\n')
     }
-    // Add merges: "he"=256, "ll"=257, "hel"=258, "hell"=259, "hello"=260, " w"=261, "wo"=262, "wor"=263, "world"=264, " world"=265
     let merges: [str; 10] = ["he", "ll", "hel", "hell", "hello", " w", "wo", "wor", "world", " world"]
     for i in 0u64..10u64 {
         let mb: [u8] = merges[i]
@@ -41,15 +39,61 @@ test "load_tiktoken_file works with MemFs (typed effects, zero disk I/O)" {
     }
 }
 
-test "special tokens encode and decode accurately" {
+test "special tokens longest-match and encode/decode" {
     let vocab_text: str = make_mini_tiktoken()
-    let tok: Tokenizer = load_tiktoken_bytes(vocab_text, .Cl100k, special_tokens_for("cl100k_base"))?
-    let ids: Vec<u32> = tok.encode_with_special("hello<|endoftext|> world")
-    assert ids.len() == 3u64
-    assert ids[0u64] == 260u32
-    assert ids[1u64] == 100257u32
-    assert ids[2u64] == 265u32
-    assert tok.decode(ids.view_of())? == "hello<|endoftext|> world"
+    let specials: Vec<SpecialToken> = [
+        SpecialToken { text: "<|im_start|>", id: 500u32 },
+        SpecialToken { text: "<|im_start|>system", id: 501u32 },
+    ]
+    let tok: Tokenizer = load_tiktoken_bytes(vocab_text, .Cl100k, move specials)?
+    let ids: Vec<u32> = tok.encode_with_special("<|im_start|>system hello<|im_start|>")
+    assert ids[0u64] == 501u32
+    assert ids[ids.len() - 1u64] == 500u32
+    assert tok.decode(ids.view_of())? == "<|im_start|>system hello<|im_start|>"
+}
+
+test "o200k pretokenizer respects Branch 1 before Branch 2 on Lo+Lu and M+Lu" {
+    // ' 亚洲AV' must split as [' 亚洲', 'AV'], NOT [' 亚洲AV']
+    let s1: [u8] = " 亚洲AV"
+    let e1: u64 = next_o200k(s1, 0u64)
+    assert e1 == 7u64 // ' '(1) + '亚'(3) + '洲'(3)
+    assert next_o200k(s1, e1) == 9u64
+
+    // 'A\u0301B' splits as ['A\u0301', 'B'] (Branch 1 backtracks to M)
+    let s2: [u8] = [65u8, 0xCCu8, 0x81u8, 66u8]
+    assert next_o200k(s2, 0u64) == 3u64
+
+    // 'A\u0301Ba' stays whole ['A\u0301Ba'] (Branch 1 U* eats A+M+B, L+ eats a)
+    let s3: [u8] = [65u8, 0xCCu8, 0x81u8, 66u8, 97u8]
+    assert next_o200k(s3, 0u64) == 5u64
+}
+
+test "malformed UTF-8 steps 1 byte without swallowing following ASCII" {
+    let raw: [u8] = [0x80u8, 97u8] // stray continuation byte + 'a'
+    let (cp0, len0) = decode_utf8(raw, 0u64)
+    assert cp0 == 0xFFFDu32
+    assert len0 == 1u64
+    let (cp1, len1) = decode_utf8(raw, 1u64)
+    assert cp1 == 97u32
+    assert len1 == 1u64
+}
+
+test "untrusted vocab loader rejects OOM rank, overflow, zero-len token, and bad surrogate" {
+    let bad_oom: [u8] = "YQ== 4000000000\n"
+    let r1: Result<Tokenizer, LoadError> = try load_tiktoken_bytes(bad_oom, .Cl100k, [])
+    assert r1.is_err()
+
+    let bad_overflow: [u8] = "YQ== 99999999999999999999999999\n"
+    let r2: Result<Tokenizer, LoadError> = try load_tiktoken_bytes(bad_overflow, .Cl100k, [])
+    assert r2.is_err()
+
+    let bad_empty: [u8] = " 0\n"
+    let r3: Result<Tokenizer, LoadError> = try load_tiktoken_bytes(bad_empty, .Cl100k, [])
+    assert r3.is_err()
+
+    let bad_surr: [u8] = "{\"model\":{\"vocab\":{\"\\uD800\\u0041\":0}}}"
+    let r4: Result<Tokenizer, LoadError> = try load_hf_json_bytes(bad_surr, .R50k)
+    assert r4.is_err()
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
@@ -63,7 +107,6 @@ test "hot path encode_ordinary_into performs ZERO heap allocations and ZERO buff
     let scratch: Scratch = Scratch.new()
     let out: Vec<u32> = Vec.with_capacity<u32>(256u64)
     let sample: [u8] = "hello world! don't panic 123456 hello world"
-    // Warm up and verify strict @budget(max_heap_allocs: 0, max_buffer_copies: 0)
     hot_encode_zero_alloc(tok, sample, mut scratch, mut out)
     assert out.len() > 0u64
     out.clear()
@@ -71,11 +114,11 @@ test "hot path encode_ordinary_into performs ZERO heap allocations and ZERO buff
     assert tok.decode(out.view_of())? == "hello world! don't panic 123456 hello world"
 }
 
-test "property: decode(encode(text)) == text for arbitrary generated inputs" (seed: u64, mut random: std.Tape) {
+test "property: decode(encode(text)) == text for arbitrary generated inputs including long pieces" (seed: u64, mut random: std.Tape) {
     let _ = seed
     let vocab_text: str = make_mini_tiktoken()
     let tok: Tokenizer = load_tiktoken_bytes(vocab_text, .O200k, [])?
-    let len: u64 = random.pick(96u64)
+    let len: u64 = random.pick(160u64)
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
     for _ in 0u64..len {
         let ch: u8 = (32u64 + random.pick(95u64)).to_u8()

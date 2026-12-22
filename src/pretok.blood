@@ -8,6 +8,7 @@ pub enum PreTokKind {
     Cl100k
     O200k
     Qwen2
+    Llama3
 }
 
 /// Checks if `bytes[pos..]` starts with an English contraction (`'s`, `'t`, `'re`, `'ve`, `'m`, `'ll`, `'d`).
@@ -132,11 +133,15 @@ priv fn scan_o200k_lower_end(bytes: [u8], start: u64) -> u64 {
     cur
 }
 
+/// Scans `U = [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*` starting at `start`.
+/// Returns `(u_end, last_in_L_end)` where `last_in_L_end` is the byte offset right after
+/// the last character belonging to `U ∩ L = [\p{Lm}\p{Lo}\p{M}]` (or 0 if none).
 @inline
 @overflow(wrap)
-priv fn scan_o200k_upper_end(bytes: [u8], start: u64) -> u64 {
+priv fn scan_o200k_upper_end(bytes: [u8], start: u64, init_last_l: u64) -> (u64, u64) {
     let n: u64 = bytes.len
     let cur: u64 = start
+    let last_l: u64 = init_last_l
     while cur < n {
         let b: u8 = bytes[cur]
         if b < 0x80u8 {
@@ -144,15 +149,19 @@ priv fn scan_o200k_upper_end(bytes: [u8], start: u64) -> u64 {
                 cur += 1u64
                 continue
             }
-            return cur
+            return (cur, last_l)
         }
         let (cp, clen) = decode_utf8(bytes, cur)
-        if !is_o200k_upper_cat(cat_cp(cp)) {
-            return cur
+        let c: u8 = cat_cp(cp)
+        if !is_o200k_upper_cat(c) {
+            return (cur, last_l)
         }
         cur += clen
+        if c == CAT_LETTER_OTHER || c == CAT_MARK {
+            last_l = cur
+        }
     }
-    cur
+    (cur, last_l)
 }
 
 @inline
@@ -379,9 +388,16 @@ priv fn scan_o200k_word(bytes: [u8], start: u64) -> u64 {
             return cur + match_contraction(bytes, cur, true)
         }
         if b >= 'A' && b <= 'Z' {
-            let cur_u: u64 = scan_o200k_upper_end(bytes, start + 1u64)
+            let (cur_u, last_l) = scan_o200k_upper_end(bytes, start + 1u64, 0u64)
             let cur_l: u64 = scan_o200k_lower_end(bytes, cur_u)
-            return cur_l + match_contraction(bytes, cur_l, true)
+            let body_end: u64 = if cur_l > cur_u {
+                cur_l
+            } else if last_l > 0u64 {
+                last_l
+            } else {
+                cur_u
+            }
+            return body_end + match_contraction(bytes, body_end, true)
         }
         return 0u64
     }
@@ -390,9 +406,24 @@ priv fn scan_o200k_word(bytes: [u8], start: u64) -> u64 {
     if !is_o200k_upper_cat(c0) && !is_o200k_lower_cat(c0) {
         return 0u64
     }
-    let cur_u: u64 = if is_o200k_upper_cat(c0) { scan_o200k_upper_end(bytes, start + l0) } else { start }
+    if !is_o200k_upper_cat(c0) {
+        // Starts with Ll (`CAT_LOWER`): pure Branch 1 L+
+        let cur_l: u64 = scan_o200k_lower_end(bytes, start + l0)
+        return cur_l + match_contraction(bytes, cur_l, true)
+    }
+    let init_last_l: u64 = if c0 == CAT_LETTER_OTHER || c0 == CAT_MARK { start + l0 } else { 0u64 }
+    let (cur_u, last_l) = scan_o200k_upper_end(bytes, start + l0, init_last_l)
     let cur_l: u64 = scan_o200k_lower_end(bytes, cur_u)
-    cur_l + match_contraction(bytes, cur_l, true)
+    // Branch 1 (`U* L+`) wins over Branch 2 (`U+ L*`) whenever any char in `L` exists.
+    // If no `Ll` followed `cur_u` but `U*` contained `Lo|Lm|M`, Branch 1 backtracks `U*` to end at `last_l`.
+    let body_end: u64 = if cur_l > cur_u {
+        cur_l
+    } else if last_l > 0u64 {
+        last_l
+    } else {
+        cur_u
+    }
+    body_end + match_contraction(bytes, body_end, true)
 }
 
 @inline
@@ -416,16 +447,18 @@ pub fn next_o200k(bytes: [u8], pos: u64) -> u64 {
                     return cur + match_contraction(bytes, cur, true)
                 }
                 if b1 >= 'A' && b1 <= 'Z' {
-                    let cur_u: u64 = scan_o200k_upper_end(bytes, p1 + 1u64)
+                    let (cur_u, last_l) = scan_o200k_upper_end(bytes, p1 + 1u64, 0u64)
                     let cur_l: u64 = scan_o200k_lower_end(bytes, cur_u)
-                    return cur_l + match_contraction(bytes, cur_l, true)
+                    let body_end: u64 = if cur_l > cur_u { cur_l } else if last_l > 0u64 { last_l } else { cur_u }
+                    return body_end + match_contraction(bytes, body_end, true)
                 }
             }
         }
         if b0 >= 'A' && b0 <= 'Z' {
-            let cur_u: u64 = scan_o200k_upper_end(bytes, pos + 1u64)
+            let (cur_u, last_l) = scan_o200k_upper_end(bytes, pos + 1u64, 0u64)
             let cur_l: u64 = scan_o200k_lower_end(bytes, cur_u)
-            return cur_l + match_contraction(bytes, cur_l, true)
+            let body_end: u64 = if cur_l > cur_u { cur_l } else if last_l > 0u64 { last_l } else { cur_u }
+            return body_end + match_contraction(bytes, body_end, true)
         }
     }
 
@@ -558,11 +591,4 @@ pub fn next_r50k(bytes: [u8], pos: u64) -> u64 {
     scan_ws_end(bytes, pos, true, false)
 }
 
-pub fn next_pretoken(kind: PreTokKind, bytes: [u8], pos: u64) -> u64 {
-    match kind {
-        .Cl100k => next_cl100k_or_qwen(bytes, pos, 3u64, true),
-        .Qwen2 => next_cl100k_or_qwen(bytes, pos, 1u64, false),
-        .O200k => next_o200k(bytes, pos),
-        .R50k => next_r50k(bytes, pos),
-    }
-}
+
