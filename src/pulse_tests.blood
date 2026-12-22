@@ -1,0 +1,88 @@
+/// Blood-native tests: unit tests, MemFs typed-effect test, property-based roundtrip
+/// test with automatic shrinking (`std.Tape`), and `@budget(max_heap_allocs: 0)` proof.
+namespace pulse
+
+/// Builds a tiny valid byte-level BPE `.tiktoken` vocabulary in memory (all 256 bytes + common merges).
+priv fn make_mini_tiktoken() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    // Add all 256 single-byte tokens as ranks 0..255
+    let one: [u8; 1] = [0u8]
+    for i in 0u64..256u64 {
+        one[0u64] = i.to_u8()
+        let enc: str = std.enc.base64_str(one, .Standard)
+        b.push_str(enc)
+        b.push_byte(' ')
+        b.push_u64(i)
+        b.push_byte('\n')
+    }
+    // Add merges: "he"=256, "ll"=257, "hel"=258, "hell"=259, "hello"=260, " w"=261, "wo"=262, "wor"=263, "world"=264, " world"=265
+    let merges: [str; 10] = ["he", "ll", "hel", "hell", "hello", " w", "wo", "wor", "world", " world"]
+    for i in 0u64..10u64 {
+        let mb: [u8] = merges[i]
+        b.push_str(std.enc.base64_str(mb, .Standard))
+        b.push_byte(' ')
+        b.push_u64(256u64 + i)
+        b.push_byte('\n')
+    }
+    b.to_str() ?? ""
+}
+
+test "load_tiktoken_file works with MemFs (typed effects, zero disk I/O)" {
+    let vocab_text: str = make_mini_tiktoken()
+    provide { std.sys.MemFs } {
+        std.sys.write_text("virtual.tiktoken", vocab_text)?
+        let tok: Tokenizer = load_tiktoken_file("virtual.tiktoken", "cl100k_base")?
+        let ids: Vec<u32> = tok.encode_ordinary("hello world")
+        assert ids.len() == 2u64
+        assert ids[0u64] == 260u32
+        assert ids[1u64] == 265u32
+        let decoded: str = tok.decode(ids.view_of())?
+        assert decoded == "hello world"
+    }
+}
+
+test "special tokens encode and decode accurately" {
+    let vocab_text: str = make_mini_tiktoken()
+    let tok: Tokenizer = load_tiktoken_bytes(vocab_text, .Cl100k, special_tokens_for("cl100k_base"))?
+    let ids: Vec<u32> = tok.encode_with_special("hello<|endoftext|> world")
+    assert ids.len() == 3u64
+    assert ids[0u64] == 260u32
+    assert ids[1u64] == 100257u32
+    assert ids[2u64] == 265u32
+    assert tok.decode(ids.view_of())? == "hello<|endoftext|> world"
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hot_encode_zero_alloc(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>) {
+    tok.encode_ordinary_into(bytes, mut scratch, mut out)
+}
+
+test "hot path encode_ordinary_into performs ZERO heap allocations and ZERO buffer copies" {
+    let vocab_text: str = make_mini_tiktoken()
+    let tok: Tokenizer = load_tiktoken_bytes(vocab_text, .Cl100k, [])?
+    let scratch: Scratch = Scratch.new()
+    let out: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    let sample: [u8] = "hello world! don't panic 123456 hello world"
+    // Warm up and verify strict @budget(max_heap_allocs: 0, max_buffer_copies: 0)
+    hot_encode_zero_alloc(tok, sample, mut scratch, mut out)
+    assert out.len() > 0u64
+    out.clear()
+    hot_encode_zero_alloc(tok, sample, mut scratch, mut out)
+    assert tok.decode(out.view_of())? == "hello world! don't panic 123456 hello world"
+}
+
+test "property: decode(encode(text)) == text for arbitrary generated inputs" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let vocab_text: str = make_mini_tiktoken()
+    let tok: Tokenizer = load_tiktoken_bytes(vocab_text, .O200k, [])?
+    let len: u64 = random.pick(96u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        let ch: u8 = (32u64 + random.pick(95u64)).to_u8()
+        buf.push_byte(ch)
+    }
+    let text: str = buf.to_str()?
+    let ids: Vec<u32> = tok.encode_ordinary(text)
+    let roundtrip: str = tok.decode(ids.view_of())?
+    assert roundtrip == text
+}

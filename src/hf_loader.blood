@@ -1,0 +1,450 @@
+/// Fast single-pass streaming loader for Hugging Face ByteLevel BPE `tokenizer.json`
+/// (supports GPT-2, Llama 3, Qwen 2/2.5/3, DeepSeek, GPT-OSS, etc.) with zero DOM allocation.
+namespace pulse
+
+/// Builds the inverse GPT-2 `bytes_to_unicode()` lookup table: `cp (0..=0x143) -> byte (0..=255)`, or `0xFFFF` if invalid.
+priv fn make_byte_level_inv() -> [u16; 324] {
+    let inv: [u16; 324] = [0xFFFFu16; 324]
+    // Direct printable / Latin-1 bytes map to themselves: 33..=126, 161..=172, 174..=255
+    let next_cp: u64 = 256u64
+    for b in 0u64..256u64 {
+        let direct: bool = (b >= 33u64 && b <= 126u64) || (b >= 161u64 && b <= 172u64) || (b >= 174u64 && b <= 255u64)
+        if direct {
+            inv[b] = b.to_u16()
+        } else {
+            inv[next_cp] = b.to_u16()
+            next_cp += 1u64
+        }
+    }
+    inv
+}
+
+priv const BYTE_LEVEL_INV: [u16; 324] = make_byte_level_inv()
+
+@inline
+priv fn skip_ws(data: [u8], pos: u64) -> u64 {
+    let n: u64 = data.len
+    let p: u64 = pos
+    while p < n {
+        let b: u8 = data[p]
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    p
+}
+
+@inline
+priv fn hex_val(b: u8) -> u32 fails { LoadError } {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_u32()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 'a').to_u32() + 10u32
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 'A').to_u32() + 10u32
+    }
+    fail .BadFormat
+}
+
+priv fn parse_hex4(data: [u8], pos: u64) -> u32 fails { LoadError } {
+    if pos + 4u64 > data.len {
+        fail .BadFormat
+    }
+    (hex_val(data[pos])? << 12u32)
+        | (hex_val(data[pos + 1u64])? << 8u32)
+        | (hex_val(data[pos + 2u64])? << 4u32)
+        | hex_val(data[pos + 3u64])?
+}
+
+priv fn push_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Parses a JSON string starting at `pos` (where `data[pos] == '"'`), writing unescaped UTF-8 bytes into `out`.
+/// Returns position immediately after the closing `"`.
+priv fn parse_json_str_into(data: [u8], pos: u64, mut out: Vec<u8>) -> u64 fails { LoadError } {
+    let n: u64 = data.len
+    if pos >= n || data[pos] != '"' {
+        fail .BadFormat
+    }
+    let p: u64 = pos + 1u64
+    out.clear()
+    while p < n {
+        let b: u8 = data[p]
+        if b == '"' {
+            return p + 1u64
+        }
+        if b == '\\' {
+            p += 1u64
+            if p >= n {
+                fail .BadFormat
+            }
+            let esc: u8 = data[p]
+            p += 1u64
+            if esc == '"' || esc == '\\' || esc == '/' {
+                out.push(esc)
+            } else if esc == 'n' {
+                out.push('\n')
+            } else if esc == 'r' {
+                out.push('\r')
+            } else if esc == 't' {
+                out.push('\t')
+            } else if esc == 'b' {
+                out.push(8u8)
+            } else if esc == 'f' {
+                out.push(12u8)
+            } else if esc == 'u' {
+                let cp: u32 = parse_hex4(data, p)?
+                p += 4u64
+                // Handle UTF-16 surrogate pair
+                if cp >= 0xD800u32 && cp <= 0xDBFFu32 && p + 6u64 <= n && data[p] == '\\' && data[p + 1u64] == 'u' {
+                    let lo: u32 = parse_hex4(data, p + 2u64)?
+                    p += 6u64
+                    let full: u32 = 0x10000u32 + (((cp - 0xD800u32) << 10u32) | (lo - 0xDC00u32))
+                    push_utf8_cp(mut out, full)
+                } else {
+                    push_utf8_cp(mut out, cp)
+                }
+            } else {
+                fail .BadFormat
+            }
+        } else {
+            out.push(b)
+            p += 1u64
+        }
+    }
+    fail .BadFormat
+}
+
+/// Skips any JSON value starting at `pos` (whitespace already skipped).
+priv fn skip_json_value(data: [u8], pos: u64) -> u64 fails { LoadError } {
+    let n: u64 = data.len
+    let p: u64 = skip_ws(data, pos)
+    if p >= n {
+        fail .BadFormat
+    }
+    let b: u8 = data[p]
+    if b == '"' {
+        p += 1u64
+        while p < n {
+            let c: u8 = data[p]
+            if c == '\\' {
+                p += 2u64
+            } else if c == '"' {
+                return p + 1u64
+            } else {
+                p += 1u64
+            }
+        }
+        fail .BadFormat
+    }
+    if b == '{' || b == '[' {
+        let depth: u64 = 1u64
+        p += 1u64
+        while p < n && depth > 0u64 {
+            let c: u8 = data[p]
+            if c == '"' {
+                p += 1u64
+                while p < n {
+                    let sc: u8 = data[p]
+                    if sc == '\\' {
+                        p += 2u64
+                    } else if sc == '"' {
+                        p += 1u64
+                        break
+                    } else {
+                        p += 1u64
+                    }
+                }
+            } else if c == '{' || c == '[' {
+                depth += 1u64
+                p += 1u64
+            } else if c == '}' || c == ']' {
+                depth -= 1u64
+                p += 1u64
+            } else {
+                p += 1u64
+            }
+        }
+        return p
+    }
+    // Number, bool, null
+    while p < n {
+        let c: u8 = data[p]
+        if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            break
+        }
+        p += 1u64
+    }
+    p
+}
+
+priv fn parse_json_u32(data: [u8], pos: u64) -> (u32, u64) fails { LoadError } {
+    let n: u64 = data.len
+    let p: u64 = skip_ws(data, pos)
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    while p < n && data[p] >= '0' && data[p] <= '9' {
+        val = val * 10u64 + (data[p] - '0').to_u64()
+        digits += 1u64
+        p += 1u64
+    }
+    if digits == 0u64 || val > 0xFFFF_FFFEu64 {
+        fail .InvalidRank
+    }
+    (val.to_u32(), p)
+}
+
+priv fn bytes_eq_str(v: [u8], s: str) -> bool {
+    let sb: [u8] = s
+    if v.len != sb.len {
+        return false
+    }
+    for i in 0u64..v.len {
+        if v[i] != sb[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Decodes a HF ByteLevel-encoded UTF-8 token string into raw bytes, appending to `pool`.
+/// Returns `(byte_len, ok)` where `ok == false` if a scalar is outside the ByteLevel bijection.
+priv fn decode_byte_level_into(utf8: [u8], mut pool: Vec<u8>) -> (u64, bool) {
+    let start_len: u64 = pool.len()
+    let pos: u64 = 0u64
+    let n: u64 = utf8.len
+    while pos < n {
+        let (cp, clen) = decode_utf8(utf8, pos)
+        if cp >= 324u32 {
+            // Roll back partial writes? Caller checks `ok` before recording entry.
+            return (0u64, false)
+        }
+        let b: u16 = BYTE_LEVEL_INV[cp.to_u64()]
+        if b == 0xFFFFu16 {
+            return (0u64, false)
+        }
+        pool.push(b.to_u8())
+        pos += clen
+    }
+    (pool.len() - start_len, true)
+}
+
+/// Parses `"added_tokens": [ { "id": ..., "content": ..., "special": ... }, ... ]`.
+priv fn parse_added_tokens(data: [u8], pos: u64, mut specials: Vec<SpecialToken>, mut special_ids: Set<u32>) -> u64 fails { LoadError } {
+    let n: u64 = data.len
+    let p: u64 = skip_ws(data, pos)
+    if p >= n || data[p] != '[' {
+        fail .BadFormat
+    }
+    p += 1u64
+    let key_buf: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    let val_buf: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    loop {
+        p = skip_ws(data, p)
+        if p >= n {
+            fail .BadFormat
+        }
+        if data[p] == ']' {
+            return p + 1u64
+        }
+        if data[p] == ',' {
+            p += 1u64
+            continue
+        }
+        if data[p] != '{' {
+            p = skip_json_value(data, p)?
+            continue
+        }
+        p += 1u64
+        let id_val: u32 = NO_RANK
+        let content_str: str = ""
+        loop {
+            p = skip_ws(data, p)
+            if p >= n {
+                fail .BadFormat
+            }
+            if data[p] == '}' {
+                p += 1u64
+                break
+            }
+            if data[p] == ',' {
+                p += 1u64
+                continue
+            }
+            p = parse_json_str_into(data, p, mut key_buf)?
+            p = skip_ws(data, p)
+            if p >= n || data[p] != ':' {
+                fail .BadFormat
+            }
+            p = skip_ws(data, p + 1u64)
+            if bytes_eq_str(key_buf.view_of(), "id") {
+                let (v, np) = parse_json_u32(data, p)?
+                id_val = v
+                p = np
+            } else if bytes_eq_str(key_buf.view_of(), "content") {
+                p = parse_json_str_into(data, p, mut val_buf)?
+                content_str = std.text.from_utf8_slice(val_buf.view_of()) catch { std.Malformed { .. } => fail .BadFormat }
+            } else {
+                p = skip_json_value(data, p)?
+            }
+        }
+        if id_val != NO_RANK && !content_str.is_empty() {
+            let _ = special_ids.insert(id_val)
+            specials.push(SpecialToken { text: move content_str, id: id_val })
+        }
+    }
+}
+
+/// Parses a Hugging Face ByteLevel BPE `tokenizer.json` directly from bytes (pure, zero DOM allocation).
+pub fn load_hf_json_bytes(data: [u8], kind: PreTokKind) -> Tokenizer fails { LoadError } {
+    let n: u64 = data.len
+    let p: u64 = skip_ws(data, 0u64)
+    if p >= n || data[p] != '{' {
+        fail .BadFormat
+    }
+    p += 1u64
+
+    let specials: Vec<SpecialToken> = []
+    let special_ids: Set<u32> = Set.new<u32>()
+    let vocab_start: u64 = 0u64
+    let has_vocab: bool = false
+
+    let key_buf: Vec<u8> = Vec.with_capacity<u8>(128u64)
+
+    // Pass 1: find `added_tokens` and locate `model.vocab` offset so `special_ids` is ready before reading `vocab`!
+    loop {
+        p = skip_ws(data, p)
+        if p >= n {
+            break
+        }
+        if data[p] == '}' {
+            break
+        }
+        if data[p] == ',' {
+            p += 1u64
+            continue
+        }
+        p = parse_json_str_into(data, p, mut key_buf)?
+        p = skip_ws(data, p)
+        if p >= n || data[p] != ':' {
+            fail .BadFormat
+        }
+        p = skip_ws(data, p + 1u64)
+        if bytes_eq_str(key_buf.view_of(), "added_tokens") {
+            p = parse_added_tokens(data, p, mut specials, mut special_ids)?
+        } else if bytes_eq_str(key_buf.view_of(), "model") {
+            if p >= n || data[p] != '{' {
+                fail .BadFormat
+            }
+            p += 1u64
+            loop {
+                p = skip_ws(data, p)
+                if p >= n {
+                    fail .BadFormat
+                }
+                if data[p] == '}' {
+                    p += 1u64
+                    break
+                }
+                if data[p] == ',' {
+                    p += 1u64
+                    continue
+                }
+                p = parse_json_str_into(data, p, mut key_buf)?
+                p = skip_ws(data, p)
+                if p >= n || data[p] != ':' {
+                    fail .BadFormat
+                }
+                p = skip_ws(data, p + 1u64)
+                if bytes_eq_str(key_buf.view_of(), "vocab") {
+                    vocab_start = p
+                    has_vocab = true
+                }
+                p = skip_json_value(data, p)?
+            }
+        } else {
+            p = skip_json_value(data, p)?
+        }
+    }
+
+    if !has_vocab || vocab_start >= n || data[vocab_start] != '{' {
+        fail .BadFormat
+    }
+
+    // Pass 2: stream `model.vocab` directly into flat pool arrays!
+    let est: u64 = 160_000u64
+    let pool: Vec<u8> = Vec.with_capacity<u8>(1_500_000u64)
+    let entry_off: Vec<u32> = Vec.with_capacity<u32>(est)
+    let entry_len: Vec<u16> = Vec.with_capacity<u16>(est)
+    let entry_rank: Vec<u32> = Vec.with_capacity<u32>(est)
+
+    let vp: u64 = vocab_start + 1u64
+    loop {
+        vp = skip_ws(data, vp)
+        if vp >= n {
+            fail .BadFormat
+        }
+        if data[vp] == '}' {
+            break
+        }
+        if data[vp] == ',' {
+            vp += 1u64
+            continue
+        }
+        vp = parse_json_str_into(data, vp, mut key_buf)?
+        vp = skip_ws(data, vp)
+        if vp >= n || data[vp] != ':' {
+            fail .BadFormat
+        }
+        let (tok_id, np) = parse_json_u32(data, vp + 1u64)?
+        vp = np
+
+        // Skip special tokens that appear in both `vocab` and `added_tokens` (e.g. GPT-2 `<|endoftext|>`)
+        if special_ids.contains(tok_id) {
+            continue
+        }
+        let off: u32 = pool.len().to_u32()
+        let (blen, ok) = decode_byte_level_into(key_buf.view_of(), mut pool)
+        if ok && blen > 0u64 {
+            entry_off.push(off)
+            entry_len.push(blen.to_u16())
+            entry_rank.push(tok_id)
+        }
+    }
+
+    Tokenizer.build(kind, move pool, move entry_off, move entry_len, move entry_rank, move specials)
+}
+
+/// Effectful loader reading a HF `tokenizer.json` file from `std.sys.Fs`.
+pub fn load_hf_json_file(path: str, encoding_name: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
+    let kind: PreTokKind = pretok_kind_for(encoding_name)?
+    let raw: Vec<u8> = std.sys.Fs.read(path)?
+    load_hf_json_bytes(raw.view_of(), kind)?
+}
+
+/// Unified file loader: routes `.json` to HF ByteLevel BPE loader and `.tiktoken` to OpenAI loader.
+pub fn load_vocab_file(path: str, encoding_name: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
+    if path.ends_with(".json") {
+        return load_hf_json_file(path, encoding_name)?
+    }
+    load_tiktoken_file(path, encoding_name)?
+}

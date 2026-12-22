@@ -1,0 +1,568 @@
+/// SIMD-accelerated (`std.simd.u8x32`) zero-allocation finite-state pre-tokenizers
+/// for OpenAI (r50k, p50k, cl100k, o200k) and Hugging Face BPE (GPT-2, Qwen 2/2.5/3, Llama 3).
+namespace pulse
+
+@derive(Copy, Eq, Show)
+pub enum PreTokKind {
+    R50k
+    Cl100k
+    O200k
+    Qwen2
+}
+
+/// Checks if `bytes[pos..]` starts with an English contraction (`'s`, `'t`, `'re`, `'ve`, `'m`, `'ll`, `'d`).
+@inline
+@overflow(wrap)
+priv fn match_contraction(bytes: [u8], pos: u64, ignore_case: bool) -> u64 {
+    let n: u64 = bytes.len
+    if pos + 1u64 >= n || bytes[pos] != '\'' {
+        return 0u64
+    }
+    let c1_raw: u8 = bytes[pos + 1u64]
+    let c1: u8 = if ignore_case { c1_raw | 32u8 } else { c1_raw }
+    if c1 == 's' || c1 == 'd' || c1 == 'm' || c1 == 't' {
+        return 2u64
+    }
+    if pos + 2u64 < n {
+        let c2_raw: u8 = bytes[pos + 2u64]
+        let c2: u8 = if ignore_case { c2_raw | 32u8 } else { c2_raw }
+        if (c1 == 'l' && c2 == 'l') || (c1 == 'v' && c2 == 'e') || (c1 == 'r' && c2 == 'e') {
+            return 3u64
+        }
+    }
+    0u64
+}
+
+@inline
+priv fn cat_at(bytes: [u8], pos: u64) -> (u8, u64) {
+    let b0: u8 = bytes[pos]
+    if b0 < 0x80u8 {
+        return (cat_ascii(b0), 1u64)
+    }
+    let (cp, clen) = decode_utf8(bytes, pos)
+    (cat_cp(cp), clen)
+}
+
+/// SIMD-accelerated scan of `\p{L}*` starting at `start`.
+@inline
+@overflow(wrap)
+priv fn scan_letters_end(bytes: [u8], start: u64) -> u64 {
+    let n: u64 = bytes.len
+    let cur: u64 = start
+    let bit32: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+    while cur + 32u64 <= n {
+        let v: simd<u8, 32> = std.simd.u8x32.load(bytes, cur)
+        let lower: simd<u8, 32> = v | bit32
+        let is_alpha: simd<bool, 32> = std.simd.u8x32.in_range(lower, 'a', 'z')
+        let mask: u32 = is_alpha.bitmask()
+        if mask == 0xFFFF_FFFFu32 {
+            cur += 32u64
+            continue
+        }
+        let step: u64 = std.u32.trailing_zeros(mask ^ 0xFFFF_FFFFu32).to_u64()
+        cur += step
+        if bytes[cur] < 0x80u8 {
+            return cur
+        }
+        let (cp, clen) = decode_utf8(bytes, cur)
+        if !is_letter_cat(cat_cp(cp)) {
+            return cur
+        }
+        cur += clen
+    }
+    while cur < n {
+        let b: u8 = bytes[cur]
+        if b < 0x80u8 {
+            let lo: u8 = b | 32u8
+            if lo >= 'a' && lo <= 'z' {
+                cur += 1u64
+                continue
+            }
+            return cur
+        }
+        let (cp, clen) = decode_utf8(bytes, cur)
+        if !is_letter_cat(cat_cp(cp)) {
+            return cur
+        }
+        cur += clen
+    }
+    cur
+}
+
+/// SIMD-accelerated scan of `o200k` lowercase/modifier/other/mark class `[\p{Ll}\p{Lm}\p{Lo}\p{M}]*`.
+@inline
+@overflow(wrap)
+priv fn scan_o200k_lower_end(bytes: [u8], start: u64) -> u64 {
+    let n: u64 = bytes.len
+    let cur: u64 = start
+    while cur + 32u64 <= n {
+        let v: simd<u8, 32> = std.simd.u8x32.load(bytes, cur)
+        let is_lo: simd<bool, 32> = std.simd.u8x32.in_range(v, 'a', 'z')
+        let mask: u32 = is_lo.bitmask()
+        if mask == 0xFFFF_FFFFu32 {
+            cur += 32u64
+            continue
+        }
+        let step: u64 = std.u32.trailing_zeros(mask ^ 0xFFFF_FFFFu32).to_u64()
+        cur += step
+        if bytes[cur] < 0x80u8 {
+            return cur
+        }
+        let (cp, clen) = decode_utf8(bytes, cur)
+        if !is_o200k_lower_cat(cat_cp(cp)) {
+            return cur
+        }
+        cur += clen
+    }
+    while cur < n {
+        let b: u8 = bytes[cur]
+        if b < 0x80u8 {
+            if b >= 'a' && b <= 'z' {
+                cur += 1u64
+                continue
+            }
+            return cur
+        }
+        let (cp, clen) = decode_utf8(bytes, cur)
+        if !is_o200k_lower_cat(cat_cp(cp)) {
+            return cur
+        }
+        cur += clen
+    }
+    cur
+}
+
+@inline
+@overflow(wrap)
+priv fn scan_o200k_upper_end(bytes: [u8], start: u64) -> u64 {
+    let n: u64 = bytes.len
+    let cur: u64 = start
+    while cur < n {
+        let b: u8 = bytes[cur]
+        if b < 0x80u8 {
+            if b >= 'A' && b <= 'Z' {
+                cur += 1u64
+                continue
+            }
+            return cur
+        }
+        let (cp, clen) = decode_utf8(bytes, cur)
+        if !is_o200k_upper_cat(cat_cp(cp)) {
+            return cur
+        }
+        cur += clen
+    }
+    cur
+}
+
+@inline
+@overflow(wrap)
+priv fn scan_punct_end(bytes: [u8], start: u64) -> u64 {
+    let n: u64 = bytes.len
+    let cur: u64 = start
+    while cur < n {
+        let b: u8 = bytes[cur]
+        if b < 0x80u8 {
+            if cat_ascii(b) == CAT_OTHER {
+                cur += 1u64
+                continue
+            }
+            return cur
+        }
+        let (cp, clen) = decode_utf8(bytes, cur)
+        let c: u8 = cat_cp(cp)
+        if is_space_cat(c) || is_letter_cat(c) || is_num_cat(c) {
+            return cur
+        }
+        cur += clen
+    }
+    cur
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn scan_ws_end(bytes: [u8], pos: u64, eof_ws_first: bool, split_nl: bool) -> u64 {
+    let n: u64 = bytes.len
+    let cur: u64 = pos
+    let prev_start: u64 = pos
+    let last_nl_end: u64 = 0u64
+    let ws_count: u64 = 0u64
+    let sp_vec: simd<u8, 32> = std.simd.u8x32.splat(' ')
+    while cur + 32u64 <= n {
+        let v: simd<u8, 32> = std.simd.u8x32.load(bytes, cur)
+        let m: u32 = (v == sp_vec).bitmask()
+        if m == 0xFFFF_FFFFu32 {
+            prev_start = cur + 31u64
+            cur += 32u64
+            ws_count += 32u64
+            continue
+        }
+        let step: u64 = std.u32.trailing_zeros(m ^ 0xFFFF_FFFFu32).to_u64()
+        if step > 0u64 {
+            prev_start = cur + step - 1u64
+            cur += step
+            ws_count += step
+        }
+        break
+    }
+    while cur < n {
+        let b: u8 = bytes[cur]
+        let (c, l) = cat_at(bytes, cur)
+        if !is_space_cat(c) {
+            break
+        }
+        prev_start = cur
+        cur += l
+        ws_count += 1u64
+        if split_nl && (b == '\r' || b == '\n') {
+            last_nl_end = cur
+        }
+    }
+    if eof_ws_first && cur == n {
+        return cur
+    }
+    if split_nl && last_nl_end > 0u64 {
+        return last_nl_end
+    }
+    if cur == n {
+        return cur
+    }
+    if ws_count >= 2u64 {
+        return prev_start
+    }
+    cur
+}
+
+/// Fast single-step pre-tokenizer for `cl100k_base` (`max_digits=3`, `eof_ws_first=true`)
+/// and `qwen2` (`max_digits=1`, `eof_ws_first=false`).
+@inline
+@overflow(wrap)
+pub fn next_cl100k_or_qwen(bytes: [u8], pos: u64, max_digits: u64, eof_ws_first: bool) -> u64 {
+    let n: u64 = bytes.len
+    let b0: u8 = bytes[pos]
+
+    // Fast ASCII path 1: `' ' + [A-Za-z]+` or `[A-Za-z]+` (~65% of all pre-tokens!)
+    if b0 < 0x80u8 {
+        let lo0: u8 = b0 | 32u8
+        if lo0 >= 'a' && lo0 <= 'z' {
+            return scan_letters_end(bytes, pos + 1u64)
+        }
+        if b0 == ' ' {
+            let p1: u64 = pos + 1u64
+            if p1 < n {
+                let b1: u8 = bytes[p1]
+                if b1 < 0x80u8 {
+                    let lo1: u8 = b1 | 32u8
+                    if lo1 >= 'a' && lo1 <= 'z' {
+                        return scan_letters_end(bytes, p1 + 1u64)
+                    }
+                    if cat_ascii(b1) == CAT_OTHER {
+                        let cur: u64 = scan_punct_end(bytes, p1 + 1u64)
+                        while cur < n && (bytes[cur] == '\r' || bytes[cur] == '\n') {
+                            cur += 1u64
+                        }
+                        return cur
+                    }
+                } else {
+                    let (cat1, len1) = cat_at(bytes, p1)
+                    if is_letter_cat(cat1) {
+                        return scan_letters_end(bytes, p1 + len1)
+                    }
+                    if !is_space_cat(cat1) && !is_num_cat(cat1) {
+                        let cur: u64 = scan_punct_end(bytes, p1 + len1)
+                        while cur < n && (bytes[cur] == '\r' || bytes[cur] == '\n') {
+                            cur += 1u64
+                        }
+                        return cur
+                    }
+                }
+            }
+        }
+        if b0 == '\'' {
+            let cl: u64 = match_contraction(bytes, pos, true)
+            if cl > 0u64 {
+                return pos + cl
+            }
+        }
+        let cat0: u8 = cat_ascii(b0)
+        if cat0 == CAT_NUM {
+            let cur: u64 = pos + 1u64
+            let count: u64 = 1u64
+            while cur < n && count < max_digits {
+                let b: u8 = bytes[cur]
+                if b < 0x80u8 {
+                    if b >= '0' && b <= '9' {
+                        cur += 1u64
+                        count += 1u64
+                        continue
+                    }
+                    return cur
+                }
+                let (c, l) = cat_at(bytes, cur)
+                if !is_num_cat(c) {
+                    return cur
+                }
+                cur += l
+                count += 1u64
+            }
+            return cur
+        }
+        if b0 != '\r' && b0 != '\n' {
+            let p1: u64 = pos + 1u64
+            if p1 < n {
+                let (cat1, len1) = cat_at(bytes, p1)
+                if is_letter_cat(cat1) {
+                    return scan_letters_end(bytes, p1 + len1)
+                }
+            }
+        }
+        if cat0 == CAT_OTHER {
+            let cur: u64 = scan_punct_end(bytes, pos + 1u64)
+            while cur < n && (bytes[cur] == '\r' || bytes[cur] == '\n') {
+                cur += 1u64
+            }
+            return cur
+        }
+        // Space / newline
+        return scan_ws_end(bytes, pos, eof_ws_first, true)
+    }
+
+    // Non-ASCII start
+    let (cp0, len0) = decode_utf8(bytes, pos)
+    let cat0: u8 = cat_cp(cp0)
+    if is_letter_cat(cat0) {
+        return scan_letters_end(bytes, pos + len0)
+    }
+    if !is_num_cat(cat0) {
+        let p1: u64 = pos + len0
+        if p1 < n {
+            let (cat1, len1) = cat_at(bytes, p1)
+            if is_letter_cat(cat1) {
+                return scan_letters_end(bytes, p1 + len1)
+            }
+        }
+    }
+    if is_num_cat(cat0) {
+        let cur: u64 = pos + len0
+        let count: u64 = 1u64
+        while cur < n && count < max_digits {
+            let (c, l) = cat_at(bytes, cur)
+            if !is_num_cat(c) {
+                break
+            }
+            cur += l
+            count += 1u64
+        }
+        return cur
+    }
+    if !is_space_cat(cat0) {
+        let cur: u64 = scan_punct_end(bytes, pos + len0)
+        while cur < n && (bytes[cur] == '\r' || bytes[cur] == '\n') {
+            cur += 1u64
+        }
+        return cur
+    }
+    scan_ws_end(bytes, pos, eof_ws_first, true)
+}
+
+@inline
+@overflow(wrap)
+priv fn scan_o200k_word(bytes: [u8], start: u64) -> u64 {
+    let n: u64 = bytes.len
+    if start >= n {
+        return 0u64
+    }
+    let b: u8 = bytes[start]
+    if b < 0x80u8 {
+        if b >= 'a' && b <= 'z' {
+            let cur: u64 = scan_o200k_lower_end(bytes, start + 1u64)
+            return cur + match_contraction(bytes, cur, true)
+        }
+        if b >= 'A' && b <= 'Z' {
+            let cur_u: u64 = scan_o200k_upper_end(bytes, start + 1u64)
+            let cur_l: u64 = scan_o200k_lower_end(bytes, cur_u)
+            return cur_l + match_contraction(bytes, cur_l, true)
+        }
+        return 0u64
+    }
+    let (cp0, l0) = decode_utf8(bytes, start)
+    let c0: u8 = cat_cp(cp0)
+    if !is_o200k_upper_cat(c0) && !is_o200k_lower_cat(c0) {
+        return 0u64
+    }
+    let cur_u: u64 = if is_o200k_upper_cat(c0) { scan_o200k_upper_end(bytes, start + l0) } else { start }
+    let cur_l: u64 = scan_o200k_lower_end(bytes, cur_u)
+    cur_l + match_contraction(bytes, cur_l, true)
+}
+
+@inline
+@overflow(wrap)
+pub fn next_o200k(bytes: [u8], pos: u64) -> u64 {
+    let n: u64 = bytes.len
+    let b0: u8 = bytes[pos]
+
+    // Ultra-fast ASCII common paths
+    if b0 < 0x80u8 {
+        if b0 >= 'a' && b0 <= 'z' {
+            let cur: u64 = scan_o200k_lower_end(bytes, pos + 1u64)
+            return cur + match_contraction(bytes, cur, true)
+        }
+        if b0 == ' ' {
+            let p1: u64 = pos + 1u64
+            if p1 < n {
+                let b1: u8 = bytes[p1]
+                if b1 >= 'a' && b1 <= 'z' {
+                    let cur: u64 = scan_o200k_lower_end(bytes, p1 + 1u64)
+                    return cur + match_contraction(bytes, cur, true)
+                }
+                if b1 >= 'A' && b1 <= 'Z' {
+                    let cur_u: u64 = scan_o200k_upper_end(bytes, p1 + 1u64)
+                    let cur_l: u64 = scan_o200k_lower_end(bytes, cur_u)
+                    return cur_l + match_contraction(bytes, cur_l, true)
+                }
+            }
+        }
+        if b0 >= 'A' && b0 <= 'Z' {
+            let cur_u: u64 = scan_o200k_upper_end(bytes, pos + 1u64)
+            let cur_l: u64 = scan_o200k_lower_end(bytes, cur_u)
+            return cur_l + match_contraction(bytes, cur_l, true)
+        }
+    }
+
+    let (cat0, len0) = cat_at(bytes, pos)
+
+    if b0 != '\r' && b0 != '\n' && !is_letter_cat(cat0) && !is_num_cat(cat0) {
+        let w1: u64 = scan_o200k_word(bytes, pos + len0)
+        if w1 > 0u64 {
+            return w1
+        }
+    }
+    let w0: u64 = scan_o200k_word(bytes, pos)
+    if w0 > 0u64 {
+        return w0
+    }
+
+    if is_num_cat(cat0) {
+        let cur: u64 = pos + len0
+        let count: u64 = 1u64
+        while cur < n && count < 3u64 {
+            let (c, l) = cat_at(bytes, cur)
+            if !is_num_cat(c) {
+                break
+            }
+            cur += l
+            count += 1u64
+        }
+        return cur
+    }
+
+    if b0 == ' ' {
+        let p1: u64 = pos + 1u64
+        if p1 < n {
+            let (cat1, len1) = cat_at(bytes, p1)
+            if !is_space_cat(cat1) && !is_letter_cat(cat1) && !is_num_cat(cat1) {
+                let cur: u64 = scan_punct_end(bytes, p1 + len1)
+                while cur < n && (bytes[cur] == '\r' || bytes[cur] == '\n' || bytes[cur] == '/') {
+                    cur += 1u64
+                }
+                return cur
+            }
+        }
+    } else if !is_space_cat(cat0) {
+        let cur: u64 = scan_punct_end(bytes, pos + len0)
+        while cur < n && (bytes[cur] == '\r' || bytes[cur] == '\n' || bytes[cur] == '/') {
+            cur += 1u64
+        }
+        return cur
+    }
+
+    scan_ws_end(bytes, pos, false, true)
+}
+
+@inline
+@overflow(wrap)
+pub fn next_r50k(bytes: [u8], pos: u64) -> u64 {
+    let n: u64 = bytes.len
+    let b0: u8 = bytes[pos]
+
+    if b0 < 0x80u8 {
+        let lo0: u8 = b0 | 32u8
+        if lo0 >= 'a' && lo0 <= 'z' {
+            return scan_letters_end(bytes, pos + 1u64)
+        }
+        if b0 == ' ' {
+            let p1: u64 = pos + 1u64
+            if p1 < n {
+                let b1: u8 = bytes[p1]
+                if b1 < 0x80u8 {
+                    let lo1: u8 = b1 | 32u8
+                    if lo1 >= 'a' && lo1 <= 'z' {
+                        return scan_letters_end(bytes, p1 + 1u64)
+                    }
+                    if cat_ascii(b1) == CAT_OTHER {
+                        return scan_punct_end(bytes, p1 + 1u64)
+                    }
+                }
+            }
+        }
+        if b0 == '\'' {
+            let cl: u64 = match_contraction(bytes, pos, false)
+            if cl > 0u64 {
+                return pos + cl
+            }
+        }
+    }
+
+    let (cat0, len0) = cat_at(bytes, pos)
+
+    if is_letter_cat(cat0) {
+        return scan_letters_end(bytes, pos + len0)
+    }
+    if b0 == ' ' && pos + 1u64 < n {
+        let (cat1, len1) = cat_at(bytes, pos + 1u64)
+        if is_letter_cat(cat1) {
+            return scan_letters_end(bytes, pos + 1u64 + len1)
+        }
+        if is_num_cat(cat1) {
+            let cur: u64 = pos + 1u64 + len1
+            while cur < n {
+                let (c, l) = cat_at(bytes, cur)
+                if !is_num_cat(c) {
+                    break
+                }
+                cur += l
+            }
+            return cur
+        }
+        if !is_space_cat(cat1) {
+            return scan_punct_end(bytes, pos + 1u64 + len1)
+        }
+    }
+
+    if is_num_cat(cat0) {
+        let cur: u64 = pos + len0
+        while cur < n {
+            let (c, l) = cat_at(bytes, cur)
+            if !is_num_cat(c) {
+                break
+            }
+            cur += l
+        }
+        return cur
+    }
+
+    if !is_space_cat(cat0) {
+        return scan_punct_end(bytes, pos + len0)
+    }
+
+    scan_ws_end(bytes, pos, true, false)
+}
+
+pub fn next_pretoken(kind: PreTokKind, bytes: [u8], pos: u64) -> u64 {
+    match kind {
+        .Cl100k => next_cl100k_or_qwen(bytes, pos, 3u64, true),
+        .Qwen2 => next_cl100k_or_qwen(bytes, pos, 1u64, false),
+        .O200k => next_o200k(bytes, pos),
+        .R50k => next_r50k(bytes, pos),
+    }
+}
