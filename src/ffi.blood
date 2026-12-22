@@ -1,0 +1,208 @@
+/// Zero-`unsafe` C ABI & WebAssembly exports for `pulse` (`libpulse.so`, `pulse.h`, `pulse.wasm`).
+///
+/// Encoding kind IDs:
+///   0 = r50k_base / p50k_base / gpt2
+///   1 = cl100k_base
+///   2 = o200k_base
+///   3 = qwen2 / qwen2.5
+namespace pulse
+
+pub struct PulseHandle {
+    pub tok: Tokenizer
+    pub scratch: Scratch
+    pub out_ids: Vec<u32>
+    pub out_bytes: std.bytes.Bytes
+}
+
+priv fn kind_from_u32(k: u32) -> PreTokKind {
+    if k == 0u32 {
+        return .R50k
+    }
+    if k == 2u32 {
+        return .O200k
+    }
+    if k == 3u32 {
+        return .Qwen2
+    }
+    .Cl100k
+}
+
+priv fn specials_from_u32(k: u32) -> Vec<SpecialToken> {
+    if k == 0u32 {
+        return special_tokens_for("r50k_base")
+    }
+    if k == 1u32 {
+        return special_tokens_for("cl100k_base")
+    }
+    if k == 2u32 {
+        return special_tokens_for("o200k_base")
+    }
+    []
+}
+
+/// Loads a `.tiktoken` vocabulary from raw bytes. Returns an opaque handle (> 0), or 0 on error.
+@export("pulse_load_tiktoken")
+pub fn pulse_load_tiktoken(data: [u8], kind_id: u32) -> u64 {
+    let kind: PreTokKind = kind_from_u32(kind_id)
+    let specials: Vec<SpecialToken> = specials_from_u32(kind_id)
+    let tok: Tokenizer = load_tiktoken_bytes(data, kind, move specials) catch {
+        LoadError.BadFormat | LoadError.InvalidBase64 | LoadError.InvalidRank | LoadError.UnknownEncoding => return 0u64
+    }
+    let h: PulseHandle = PulseHandle {
+        tok: move tok
+        scratch: Scratch.new()
+        out_ids: Vec.with_capacity<u32>(4096u64)
+        out_bytes: std.bytes.Bytes.with_capacity(4096u64)
+    }
+    std.hot.box_new<PulseHandle>(move h)
+}
+
+/// Loads a Hugging Face ByteLevel BPE `tokenizer.json` from raw bytes. Returns an opaque handle (> 0), or 0 on error.
+@export("pulse_load_hf_json")
+pub fn pulse_load_hf_json(data: [u8], kind_id: u32) -> u64 {
+    let kind: PreTokKind = kind_from_u32(kind_id)
+    let tok: Tokenizer = load_hf_json_bytes(data, kind) catch {
+        LoadError.BadFormat | LoadError.InvalidBase64 | LoadError.InvalidRank | LoadError.UnknownEncoding => return 0u64
+    }
+    let h: PulseHandle = PulseHandle {
+        tok: move tok
+        scratch: Scratch.new()
+        out_ids: Vec.with_capacity<u32>(4096u64)
+        out_bytes: std.bytes.Bytes.with_capacity(4096u64)
+    }
+    std.hot.box_new<PulseHandle>(move h)
+}
+
+/// Frees a tokenizer handle created by `pulse_load_tiktoken` or `pulse_load_hf_json`.
+@export("pulse_free")
+pub fn pulse_free(handle: u64) {
+    if handle != 0u64 {
+        let _ = std.hot.try_box_drop<PulseHandle>(handle)
+    }
+}
+
+/// Encodes `text` (ordinary mode, ignoring special tokens) into `dst`.
+/// Returns token count (`>= 0`) if `dst` was large enough, or `-needed_len` if `dst` was too small
+/// (caller may then call `pulse_copy_last_tokens` without re-encoding). Returns `-1` on invalid handle.
+@export("pulse_encode_ordinary")
+pub fn pulse_encode_ordinary(handle: u64, text: [u8], mut dst: [u32]) -> i64 {
+    if handle == 0u64 {
+        return -1i64
+    }
+    let res: Option<i64> = std.hot.try_with_box_mut<PulseHandle, i64>(handle) { mut h =>
+        h.out_ids.clear()
+        h.tok.encode_ordinary_into(text, mut h.scratch, mut h.out_ids)
+        let n: u64 = h.out_ids.len()
+        if n <= dst.len {
+            let src: [u32] = h.out_ids.view_of()
+            for i in 0u64..n {
+                dst[i] = src[i]
+            }
+            n.to_i64()
+        } else {
+            0i64 - n.to_i64()
+        }
+    }
+    res ?? -1i64
+}
+
+/// Encodes `text` recognizing special tokens into `dst`. Same return convention as `pulse_encode_ordinary`.
+@export("pulse_encode_with_special")
+pub fn pulse_encode_with_special(handle: u64, text: [u8], mut dst: [u32]) -> i64 {
+    if handle == 0u64 {
+        return -1i64
+    }
+    let res: Option<i64> = std.hot.try_with_box_mut<PulseHandle, i64>(handle) { mut h =>
+        h.out_ids.clear()
+        let s: str = std.text.from_utf8_slice(text) catch { std.Malformed { .. } => return -2i64 }
+        let ids: Vec<u32> = h.tok.encode_with_special(s)
+        h.out_ids = move ids
+        let n: u64 = h.out_ids.len()
+        if n <= dst.len {
+            let src: [u32] = h.out_ids.view_of()
+            for i in 0u64..n {
+                dst[i] = src[i]
+            }
+            n.to_i64()
+        } else {
+            0i64 - n.to_i64()
+        }
+    }
+    res ?? -1i64
+}
+
+/// Copies the token IDs produced by the most recent `pulse_encode_*` call into `dst`.
+@export("pulse_copy_last_tokens")
+pub fn pulse_copy_last_tokens(handle: u64, mut dst: [u32]) -> i64 {
+    if handle == 0u64 {
+        return -1i64
+    }
+    let res: Option<i64> = std.hot.try_with_box<PulseHandle, i64>(handle) { h =>
+        let n: u64 = h.out_ids.len()
+        if n > dst.len {
+            return 0i64 - n.to_i64()
+        }
+        let src: [u32] = h.out_ids.view_of()
+        for i in 0u64..n {
+            dst[i] = src[i]
+        }
+        n.to_i64()
+    }
+    res ?? -1i64
+}
+
+/// Fast token count without copying token IDs across the FFI boundary.
+@export("pulse_count_ordinary")
+pub fn pulse_count_ordinary(handle: u64, text: [u8]) -> i64 {
+    if handle == 0u64 {
+        return -1i64
+    }
+    let res: Option<i64> = std.hot.try_with_box_mut<PulseHandle, i64>(handle) { mut h =>
+        h.out_ids.clear()
+        h.tok.encode_ordinary_into(text, mut h.scratch, mut h.out_ids)
+        h.out_ids.len().to_i64()
+    }
+    res ?? -1i64
+}
+
+/// Decodes `tokens` into UTF-8/raw bytes in `dst`. Returns byte count (`>= 0`) or `-needed_len`.
+@export("pulse_decode")
+pub fn pulse_decode(handle: u64, tokens: [u32], mut dst: [u8]) -> i64 {
+    if handle == 0u64 {
+        return -1i64
+    }
+    let res: Option<i64> = std.hot.try_with_box_mut<PulseHandle, i64>(handle) { mut h =>
+        h.out_bytes = h.tok.decode_bytes(tokens)
+        let src: [u8] = h.out_bytes.view_of()
+        let n: u64 = src.len
+        if n <= dst.len {
+            for i in 0u64..n {
+                dst[i] = src[i]
+            }
+            n.to_i64()
+        } else {
+            0i64 - n.to_i64()
+        }
+    }
+    res ?? -1i64
+}
+
+/// Copies the bytes produced by the most recent `pulse_decode` call into `dst`.
+@export("pulse_copy_last_bytes")
+pub fn pulse_copy_last_bytes(handle: u64, mut dst: [u8]) -> i64 {
+    if handle == 0u64 {
+        return -1i64
+    }
+    let res: Option<i64> = std.hot.try_with_box<PulseHandle, i64>(handle) { h =>
+        let src: [u8] = h.out_bytes.view_of()
+        let n: u64 = src.len
+        if n > dst.len {
+            return 0i64 - n.to_i64()
+        }
+        for i in 0u64..n {
+            dst[i] = src[i]
+        }
+        n.to_i64()
+    }
+    res ?? -1i64
+}
