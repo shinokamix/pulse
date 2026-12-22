@@ -1,0 +1,6 @@
+Package {
+    name: "pulse"
+    src: "src"
+    entry: "pulse.main"
+    ffi: Ffi { symbols: ["pulse_*"] }
+}

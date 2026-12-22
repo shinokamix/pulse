@@ -1,0 +1,35 @@
+# Blood compiler store & incremental cache (local-only, like Rust's target/)
+.blood/
+
+# Compiled binaries & Day-0 build outputs
+pulse-bin
+pulse
+libpulse.so
+libpulse.dylib
+libpulse.a
+pulse.dll
+pulse.h
+pulse.wasm
+pulse.wasm.gz
+python/pulse_tok/libpulse.so
+python/pulse_tok/libpulse.dylib
+dist/
+build/
+*.egg-info/
+*.profraw
+*.profdata
+
+# Python virtualenvs & bytecode
+.venv/
+bench/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Downloaded vocabularies & generated benchmark corpora (reproducible via bench/setup_bench.py)
+bench/vocabs/
+bench/corpora/
+
+# OS / editor noise
+.DS_Store
+*.swp
