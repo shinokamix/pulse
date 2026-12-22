@@ -1,0 +1,312 @@
+/// CLI entrypoint for `pulse`: fast pure-Blood BPE tokenizer.
+/// Subcommands:
+///   pulse count       <encoding> <vocab_path> [text_file]
+///   pulse encode      <encoding> <vocab_path> [--special] [text_file]
+///   pulse decode      <encoding> <vocab_path> <comma_or_json_ids>
+///   pulse bench       <encoding> <vocab_path> <text_file> [iters] [--uncached]
+///   pulse bench-batch <encoding> <vocab_path> <jsonl_file> [iters]
+namespace pulse
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+priv fn eprintln_safe(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn fmt_fixed2(val_100: u64) -> str {
+    let whole: u64 = val_100 / 100u64
+    let frac: u64 = val_100 % 100u64
+    if frac < 10u64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+priv fn mbs_100(n_bytes: u64, ns: u64) -> u64 {
+    if ns == 0u64 {
+        return 0u64
+    }
+    (n_bytes * 95367u64) / ns
+}
+
+priv fn read_stdin_all() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut b)? > 0u64 {}
+    move b
+}
+
+priv fn load_or_err(vocab_path: str, enc_name: str) -> Option<Tokenizer> needs { std.sys.Fs, std.sys.Stdio } {
+    let tok: Tokenizer = load_vocab_file(vocab_path, enc_name) catch {
+        std.sys.IoError { .. } => {
+            eprintln_safe("error: failed to read vocab file: $vocab_path")
+            return .None
+        }
+        LoadError.BadFormat | LoadError.InvalidBase64 | LoadError.InvalidRank | LoadError.UnknownEncoding => {
+            eprintln_safe("error: failed to parse vocab file for encoding $enc_name")
+            return .None
+        }
+    }
+    .Some(move tok)
+}
+
+priv fn cmd_bench(enc_name: str, vocab_path: str, corpus_path: str, iters: u64, use_cache: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let t0: u64 = std.perf.now_ns()
+    let .Some(tok) = load_or_err(vocab_path, enc_name) else { return 1u8 }
+    let load_ns: u64 = std.perf.now_ns() - t0
+    let load_ms_10: u64 = load_ns / 100_000u64
+
+    let text: str = std.sys.Fs.read_text(corpus_path) catch {
+        std.sys.IoError { .. } => {
+            eprintln_safe("error: failed to read corpus")
+            return 1u8
+        }
+        std.Malformed { .. } => {
+            eprintln_safe("error: corpus is not valid UTF-8")
+            return 1u8
+        }
+    }
+    let bytes: [u8] = text
+    let n_bytes: u64 = bytes.len
+
+    let scratch: Scratch = Scratch.with_cache(use_cache)
+    let out: Vec<u32> = Vec.with_capacity<u32>((n_bytes >> 2u64) + 64u64)
+    tok.encode_ordinary_into(bytes, mut scratch, mut out)
+    let n_tokens: u64 = out.len()
+
+    let best_ns: u64 = std.u64.MAX
+    let sum_ns: u64 = 0u64
+    let allocs_before: u64 = std.perf.heap_allocs()
+    for _ in 0u64..iters {
+        out.clear()
+        let s0: u64 = std.perf.now_ns()
+        tok.encode_ordinary_into(bytes, mut scratch, mut out)
+        let dt: u64 = std.perf.now_ns() - s0
+        if dt < best_ns {
+            best_ns = dt
+        }
+        sum_ns += dt
+    }
+    let hot_allocs: u64 = std.perf.heap_allocs() - allocs_before
+    let avg_ns: u64 = sum_ns / iters
+    let mode: str = if use_cache { "cached" } else { "uncached" }
+    let avg_s: str = fmt_fixed2(mbs_100(n_bytes, avg_ns))
+    let best_s: str = fmt_fixed2(mbs_100(n_bytes, best_ns))
+
+    write_line("encoding=$enc_name mode=$mode load=${load_ms_10 / 10u64}.${load_ms_10 % 10u64}ms bytes=$n_bytes tokens=$n_tokens hot_allocs=$hot_allocs avg=${avg_s}MB/s best=${best_s}MB/s") catch {
+        std.sys.IoError { .. } => return 1u8
+    }
+    0u8
+}
+
+priv fn cmd_bench_batch(enc_name: str, vocab_path: str, jsonl_path: str, iters: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(tok) = load_or_err(vocab_path, enc_name) else { return 1u8 }
+    let raw: str = std.sys.Fs.read_text(jsonl_path) catch {
+        std.sys.IoError { .. } => { eprintln_safe("error: jsonl read"); return 1u8 }
+        std.Malformed { .. } => { eprintln_safe("error: jsonl utf8"); return 1u8 }
+    }
+    let lines: Vec<str> = raw.lines()
+    let docs: Vec<str> = Vec.with_capacity<str>(lines.len())
+    let total_bytes: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let line: str = lines[i]
+        if line.is_empty() {
+            continue
+        }
+        let s: str = std.json.decode<str>(line) catch {
+            std.json.Bad { .. } => line.clone()
+        }
+        total_bytes += s.len()
+        docs.push(move s)
+    }
+    let w: Vec<Vec<u32>> = tok.encode_ordinary_batch(docs.view_of())
+    let total_toks: u64 = 0u64
+    for i in 0u64..w.len() {
+        total_toks += w[i].len()
+    }
+
+    let best_ns: u64 = std.u64.MAX
+    let sum_ns: u64 = 0u64
+    for _ in 0u64..iters {
+        let s0: u64 = std.perf.now_ns()
+        let res: Vec<Vec<u32>> = tok.encode_ordinary_batch(docs.view_of())
+        let dt: u64 = std.perf.now_ns() - s0
+        let _ = res.len()
+        if dt < best_ns {
+            best_ns = dt
+        }
+        sum_ns += dt
+    }
+    let avg_ns: u64 = sum_ns / iters
+    let avg_s: str = fmt_fixed2(mbs_100(total_bytes, avg_ns))
+    let best_s: str = fmt_fixed2(mbs_100(total_bytes, best_ns))
+    write_line("encoding=$enc_name mode=batch_mt docs=${docs.len()} bytes=$total_bytes tokens=$total_toks avg=${avg_s}MB/s best=${best_s}MB/s") catch {
+        std.sys.IoError { .. } => return 1u8
+    }
+    0u8
+}
+
+priv fn cmd_encode(enc_name: str, vocab_path: str, use_special: bool, text_opt: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(tok) = load_or_err(vocab_path, enc_name) else { return 1u8 }
+    let text: str = match text_opt {
+        .Some(path) => std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => { eprintln_safe("error: failed to read input file"); return 1u8 }
+            std.Malformed { .. } => { eprintln_safe("error: input is not valid UTF-8"); return 1u8 }
+        }
+        .None => {
+            let b: std.bytes.Bytes = read_stdin_all() catch {
+                std.sys.IoError { .. } => { eprintln_safe("error: stdin read failed"); return 1u8 }
+            }
+            b.to_str() catch {
+                std.Malformed { .. } => { eprintln_safe("error: stdin not UTF-8"); return 1u8 }
+            }
+        }
+    }
+    let ids: Vec<u32> = if use_special {
+        tok.encode_with_special(text)
+    } else {
+        tok.encode_ordinary(text)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ids.len() * 7u64 + 2u64)
+    buf.push_byte('[')
+    for i in 0u64..ids.len() {
+        if i > 0u64 {
+            buf.push_byte(',')
+        }
+        buf.push_u64(ids[i].to_u64())
+    }
+    buf.push_byte(']')
+    buf.push_byte('\n')
+    std.sys.Stdio.write_out(buf.view_of()) catch {
+        std.sys.IoError { .. } => return 1u8
+    }
+    0u8
+}
+
+priv fn cmd_decode(enc_name: str, vocab_path: str, raw_ids: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(tok) = load_or_err(vocab_path, enc_name) else { return 1u8 }
+    let ids: Vec<u32> = []
+    let bytes: [u8] = raw_ids
+    let i: u64 = 0u64
+    let n: u64 = bytes.len
+    while i < n {
+        while i < n && (bytes[i] < '0' || bytes[i] > '9') {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let val: u64 = 0u64
+        while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+            val = val * 10u64 + (bytes[i] - '0').to_u64()
+            i += 1u64
+        }
+        ids.push(val.to_u32())
+    }
+    let decoded: str = tok.decode(ids.view_of()) catch {
+        std.Malformed { .. } => {
+            eprintln_safe("error: decoded bytes are not valid UTF-8")
+            return 1u8
+        }
+    }
+    std.sys.Stdio.write_out(decoded) catch {
+        std.sys.IoError { .. } => return 1u8
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        if args.len() < 3u64 {
+            eprintln_safe("usage: pulse <encode|decode|count|bench|bench-batch> <encoding> <vocab_path> [file|ids|iters]")
+            return 2u8
+        }
+        let cmd: str = args[0u64]
+        let enc_name: str = args[1u64]
+        let vocab_path: str = args[2u64]
+        if cmd == "bench" {
+            if args.len() < 4u64 {
+                eprintln_safe("usage: pulse bench <encoding> <vocab_path> <corpus_path> [iters] [--uncached]")
+                return 2u8
+            }
+            let iters: u64 = 7u64
+            let use_cache: bool = true
+            for i in 4u64..args.len() {
+                if args[i] == "--uncached" {
+                    use_cache = false
+                } else {
+                    iters = std.num.parse_u64(args[i]) catch {
+                        std.Malformed { .. } | std.Overflow { .. } => {
+                            eprintln_safe("error: invalid iteration count")
+                            return 2u8
+                        }
+                    }
+                }
+            }
+            return cmd_bench(enc_name, vocab_path, args[3u64], iters, use_cache)
+        }
+        if cmd == "bench-batch" {
+            if args.len() < 4u64 {
+                eprintln_safe("usage: pulse bench-batch <encoding> <vocab_path> <jsonl_path> [iters]")
+                return 2u8
+            }
+            let iters: u64 = if args.len() >= 5u64 {
+                std.num.parse_u64(args[4u64]) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        eprintln_safe("error: invalid iteration count")
+                        return 2u8
+                    }
+                }
+            } else {
+                7u64
+            }
+            return cmd_bench_batch(enc_name, vocab_path, args[3u64], iters)
+        }
+        if cmd == "encode" {
+            let use_special: bool = false
+            let file_opt: Option<str> = .None
+            for i in 3u64..args.len() {
+                if args[i] == "--special" {
+                    use_special = true
+                } else {
+                    file_opt = .Some(args[i].clone())
+                }
+            }
+            return cmd_encode(enc_name, vocab_path, use_special, file_opt)
+        }
+        if cmd == "decode" {
+            if args.len() < 4u64 {
+                eprintln_safe("usage: pulse decode <encoding> <vocab_path> <ids>")
+                return 2u8
+            }
+            return cmd_decode(enc_name, vocab_path, args[3u64])
+        }
+        if cmd == "count" {
+            let .Some(tok) = load_or_err(vocab_path, enc_name) else { return 1u8 }
+            let text: str = if args.len() >= 4u64 {
+                std.sys.Fs.read_text(args[3u64]) catch {
+                    std.sys.IoError { .. } => { eprintln_safe("error: input read"); return 1u8 }
+                    std.Malformed { .. } => { eprintln_safe("error: input utf8"); return 1u8 }
+                }
+            } else {
+                let b: std.bytes.Bytes = read_stdin_all() catch {
+                    std.sys.IoError { .. } => { eprintln_safe("error: stdin"); return 1u8 }
+                }
+                b.to_str() catch {
+                    std.Malformed { .. } => { eprintln_safe("error: stdin utf8"); return 1u8 }
+                }
+            }
+            let ids: Vec<u32> = tok.encode_ordinary(text)
+            write_line("${ids.len()}") catch {
+                std.sys.IoError { .. } => return 1u8
+            }
+            return 0u8
+        }
+        eprintln_safe("unknown command: $cmd")
+        2u8
+    }
+}
