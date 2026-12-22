@@ -85,11 +85,24 @@ pulse bench-batch cl100k_base cl100k_base.tiktoken batch_1000.jsonl 5
 
 ## Performance
 
-Measured on **AMD Ryzen 7 7735HS** (16 threads, Linux x86-64) against **`tiktoken 0.14.0`** and **Hugging Face `tokenizers 1.0.0`** (`CompiledTokenizer`) using the official non-repetitive 5 MB fixtures from [`huggingface/tokbench-corpora`](https://huggingface.co/datasets/huggingface/tokbench-corpora) (`english.txt`, `agentic-swe.txt`, `russian.txt`, `chinese.txt`) plus a 1,000-document 20 MB real-text batch.
+![pulse benchmarks](bench/benchmarks.svg)
 
-All numbers are **median MB/s** with an **FNV-1a token-ID parity gate** (`EXACT` across all 16 corpus runs and all 198,436 valid UTF-8 tokens of `o200k_base`) and **0 hot-path heap allocations**.
+Measured on **AMD Ryzen 7 7735HS** (16 threads, Linux x86-64) against **`tiktoken 0.14.0`** and **Hugging Face `tokenizers 1.0.0`** (`CompiledTokenizer`) on the official non-repetitive 5 MB fixtures from [`huggingface/tokbench-corpora`](https://huggingface.co/datasets/huggingface/tokbench-corpora) plus a 1,000-document 20 MB real-text batch. All numbers are **median MB/s** with an **FNV-1a token-ID parity gate** (`EXACT` across all 16 corpus runs and all 198,436 valid UTF-8 tokens of `o200k_base`) and **0 hot-path heap allocations**.
 
-### vs OpenAI `tiktoken 0.14.0`
+| Workload | Baseline | `pulse` | Delta |
+|---|---|---:|---:|
+| `cl100k_base` 1T English / Code (5 MB) | `tiktoken` (17.8 / 12.3 MB/s) | **122.0 / 120.9 MB/s** | **6.9× / 9.9×** |
+| `o200k_base` 1T English / Code (5 MB) | `tiktoken` (25.9 / 18.7 MB/s) | **101.3 / 117.2 MB/s** | **3.9× / 6.3×** |
+| `cl100k_base` / `o200k_base` 16T batch (20 MB) | `tiktoken` (65.9 / 87.1 MB/s) | **989.7 / 962.6 MB/s** | **15.0× / 11.1×** |
+| `gpt2` / `qwen2.5` 16T batch (20 MB) | `HF v1.0` (811.2 / 559.0 MB/s) | **1,166.5 / 898.2 MB/s** | **1.44× / 1.61×** |
+| `gpt2` / `qwen2.5` 1T English (5 MB) | `HF v1.0` (299.7 / 227.6 MB/s) | **131.6 / 126.7 MB/s** | 0.44× / 0.56× |
+| Vocab cold-start load (`cl100k` / `qwen2.5`) | 95.4 ms / 319.2 ms | **8.7 ms / 21.6 ms** | **11.0× / 14.8×** |
+| WebAssembly (`pulse.wasm`, Node.js V8, 5 MB) | `tiktoken` native (17.8 MB/s) | **74.9 cold / 90.3 warm MB/s** | **36 KB gzip** |
+
+<details>
+<summary><b>Full per-corpus breakdown (cold vs warm cache, Python <code>list</code> &amp; <code>array('I')</code>, all scripts)</b></summary>
+
+#### vs OpenAI `tiktoken 0.14.0`
 
 | Encoding / Corpus (5 MB) | `tiktoken` | `pulse` Py `list` | `pulse` Py `array('I')` | `pulse` Native (Cold) | `pulse` Native (Warm) | Py / Native vs `tiktoken` |
 |---|---:|---:|---:|---:|---:|---:|
@@ -106,7 +119,7 @@ All numbers are **median MB/s** with an **FNV-1a token-ID parity gate** (`EXACT`
 | `o200k_base` `chinese.txt` | 13.4 MB/s | 13.4 MB/s | 14.4 MB/s | **14.9 MB/s** | 13.6 MB/s | **1.0× / 1.0×** |
 | **`o200k_base` 16T batch (20 MB)** | 87.1 MB/s | — | — | **962.6 MB/s** | — | **11.1×** |
 
-### vs Hugging Face `tokenizers 1.0.0` (`CompiledTokenizer`)
+#### vs Hugging Face `tokenizers 1.0.0` (`CompiledTokenizer`)
 
 | Encoding / Corpus (5 MB) | `HF v1.0` | `pulse` Py `list` | `pulse` Py `array('I')` | `pulse` Native (Cold) | `pulse` Native (Warm) | Native vs `HF v1.0` |
 |---|---:|---:|---:|---:|---:|---:|
@@ -123,10 +136,7 @@ All numbers are **median MB/s** with an **FNV-1a token-ID parity gate** (`EXACT`
 | `qwen2.5` `chinese.txt` | 33.3 MB/s | 13.5 MB/s | 14.9 MB/s | 14.9 MB/s | 15.2 MB/s | 0.46× |
 | **`qwen2.5` 16T batch (20 MB)** | 559.0 MB/s | — | — | **898.2 MB/s** | — | **1.61×** |
 
-### WebAssembly (`pulse.wasm`, Node.js V8)
-
-- **Size:** `106 KB` raw / **`36 KB` gzipped** (Unicode 16 tables + all pre-tokenizers + `.tiktoken` and `tokenizer.json` loaders)
-- **Throughput (`tokbench/english.txt`, 5 MB, 1T):** **`74.9 MB/s` cold / `90.3 MB/s` warm** median (`25.7 ms` `cl100k_base` load)
+</details>
 
 ### Reproducing
 
