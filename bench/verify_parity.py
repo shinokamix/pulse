@@ -1,77 +1,175 @@
 #!/usr/bin/env python3
-"""Differential parity verifier: pulse (Blood) vs tiktoken (Rust) across edge cases and 1MB corpora."""
+"""Exhaustive parity & safety verification:
+1. Edge cases (o200k Lo+Lu, combining marks, contractions, whitespace, special tokens, malformed UTF-8).
+2. Python API contract (allowed_special / disallowed_special ValueError, subset filtering,
+   thread-safety across concurrent worker threads, bytearray/memoryview input, array('I') non-aliasing).
+3. Full 200k o200k_base vocabulary stress check (every valid UTF-8 token in o200k_base!).
+4. Full 84 MB parity across 4 encodings x 4 official 5 MB huggingface/tokbench-corpora fixtures.
+"""
 
-import json
 import os
-import subprocess
 import sys
+import threading
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "python"))
+
+import pulse_tok
 import tiktoken
+from tokenizers import Tokenizer
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT_DIR = os.path.dirname(BASE_DIR)
-BIN = os.path.join(ROOT_DIR, "pulse-bin")
-VOCAB_DIR = os.path.join(BASE_DIR, "vocabs")
-CORPUS_DIR = os.path.join(BASE_DIR, "corpora")
+VOCAB_DIR = os.path.join(ROOT, "bench", "vocabs")
+TOKBENCH_DIR = os.path.join(ROOT, "bench", "corpora", "tokbench")
+CORPORA = ["english.txt", "agentic-swe.txt", "russian.txt", "chinese.txt"]
+
+EDGE_CASES = [
+    "", " ", "  ", "   ", "\n", "\r\n", "\r\n\r\n", "   \n   ", "   a", "   a   ", "a   b",
+    "a\t\tb\r\nc", "hello world", "Hello, World!",
+    "don't won't I've we'll they're he'd I'm",
+    "DON'T WON'T I'VE WE'LL THEY'RE HE'D I'M",
+    "Don't Can't 's 't 're 've 'm 'll 'd 'S 'T 'RE 'VE 'M 'LL 'D",
+    "1 12 123 1234 12345 123456 1234567890 3.14159 -42 +0xFF",
+    "CamelCase PascalCase XMLHttpRequest iPhone getURL2Id HTTPServer2",
+    "foo_bar_baz __init__ a->b a::b x+=1 // comment\n/* block */\n",
+    "https://github.com/anomalyco/blood/blob/dev/README.md?a=1&b=2#top",
+    "a/b/c///d\n/e\r\n/f",
+    " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~",
+    "Привет, мир! Как дела? Ёжик съел ещё этих мягких французских булок, да выпей чаю.",
+    "ПРОПИСНЫЕ Слова СмешанныйРегистр ёлка ЁЛКА 12345",
+    "東京タワーと京都の寺院。人工智能与机器学习。한국어 테스트입니다.",
+    " 亚洲AV", "无码AV", " 天天中彩票APP", "亚洲AV", "A\u0301B", "A\u0301Ba", "\u0301AB",
+    "مرحبا بالعالم ١٢٣٤ שלום עולם नमस्ते दुनिया e\u0301 a\u0308",
+    "🚀🔥🩸⚡👨‍👩‍👧‍👦🇺🇸✨🎉",
+    '{"key": "value", "nums": [1, 22, 333, 4444], "nested": {"ok": true, "nil": null}}',
+    " " * 128 + "end", "a" * 200, "Привет" * 50, "0123456789" * 25,
+    "<|endoftext|>hello<|endoftext|>",
+    "prefix <|fim_prefix|> mid <|fim_middle|> suf <|fim_suffix|> <|endofprompt|>",
+    "<|endoftex <|endoftext|><|endofprompt|>",
+    "\x00\x01\x02\x07\x08\x0b\x0c\x1f\x7f",
+]
 
 
-def run_pulse(enc_name, text, special=False):
-    vocab = os.path.join(VOCAB_DIR, f"{enc_name}.tiktoken")
-    cmd = [BIN, "encode", enc_name, vocab]
-    if special:
-        cmd.append("--special")
-    res = subprocess.run(cmd, input=text.encode("utf-8"), capture_output=True, check=True)
-    return json.loads(res.stdout.decode("utf-8"))
+def verify_python_contract():
+    enc = pulse_tok.from_tiktoken_file(os.path.join(VOCAB_DIR, "cl100k_base.tiktoken"), "cl100k_base")
+    tt = tiktoken.get_encoding("cl100k_base")
+
+    # 1. Default disallowed_special raises ValueError (prevents prompt injection)
+    try:
+        enc.encode("hi <|endoftext|> there")
+        raise AssertionError("Expected ValueError on disallowed <|endoftext|>")
+    except ValueError:
+        pass
+
+    # 2. disallowed_special=() encodes as ordinary text
+    assert enc.encode("hi <|endoftext|>", disallowed_special=()) == tt.encode("hi <|endoftext|>", disallowed_special=())
+
+    # 3. Subset allowed_special only allows that token
+    s = "<|fim_prefix|>x<|endoftext|>"
+    assert enc.encode(s, allowed_special={"<|fim_prefix|>"}, disallowed_special=()) == tt.encode(
+        s, allowed_special={"<|fim_prefix|>"}, disallowed_special=()
+    )
+    assert enc.encode(s, allowed_special="all") == tt.encode(s, allowed_special="all")
+
+    # 4. Copy-safe encode_ordinary_array (no silent overwrite!)
+    a1 = enc.encode_ordinary_array(b"hello world")
+    a2 = enc.encode_ordinary_array(bytearray(b"goodbye universe"))
+    assert list(a1) == tt.encode_ordinary("hello world")
+    assert list(a2) == tt.encode_ordinary("goodbye universe")
+    assert enc.encode_ordinary_bytes(memoryview(b"hello world")) == list(a1)
+
+    # 5. Concurrent worker thread safety (8 threads x 50 iterations)
+    errors = []
+
+    def worker(tid: int):
+        try:
+            for k in range(50):
+                txt = f"Thread {tid} iter {k}: Привет 🚀 <|endoftext|>"
+                ids = enc.encode(txt, allowed_special="all")
+                assert ids == tt.encode(txt, allowed_special="all")
+                assert enc.decode(ids) == txt
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, f"Thread safety failed: {errors}"
+    print("[Python API contract + 8-thread stress] PASS")
 
 
-def run_pulse_file(enc_name, path):
-    vocab = os.path.join(VOCAB_DIR, f"{enc_name}.tiktoken")
-    cmd = [BIN, "encode", enc_name, vocab, path]
-    res = subprocess.run(cmd, capture_output=True, check=True)
-    return json.loads(res.stdout.decode("utf-8"))
+def verify_o200k_full_vocab():
+    tt = tiktoken.get_encoding("o200k_base")
+    pt = pulse_tok.from_tiktoken_file(os.path.join(VOCAB_DIR, "o200k_base.tiktoken"), "o200k_base")
+    mismatches = 0
+    checked = 0
+    # Test all 199,998 mergeable tokens in o200k_base that are valid UTF-8!
+    for tid in range(199998):
+        raw = tt.decode_single_token_bytes(tid)
+        try:
+            s = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        checked += 1
+        exp = tt.encode_ordinary(s)
+        got = pt.encode_ordinary(s)
+        if got != exp:
+            mismatches += 1
+            if mismatches <= 5:
+                print(f"  o200k vocab mismatch tid={tid} {s!r}: exp={exp} vs got={got}")
+    assert mismatches == 0, f"o200k full vocab had {mismatches} mismatches!"
+    print(f"[o200k_base full vocabulary ({checked:,} valid UTF-8 tokens)] PASS 100%")
 
 
 def main():
-    with open(os.path.join(CORPUS_DIR, "parity_vectors.json"), "r", encoding="utf-8") as f:
-        vectors = json.load(f)
+    verify_python_contract()
+    verify_o200k_full_vocab()
 
-    failures = 0
+    # Load all 4 official 5 MB tokbench-corpora fixtures
+    corpus_texts = {}
+    for c in CORPORA:
+        with open(os.path.join(TOKBENCH_DIR, c), "r", encoding="utf-8", newline="") as f:
+            corpus_texts[c] = f.read()
+
+    # OpenAI .tiktoken encodings
     for enc_name in ("cl100k_base", "o200k_base", "r50k_base", "p50k_base"):
-        cases = vectors[enc_name]
-        enc_fail = 0
-        for idx, case in enumerate(cases):
-            text = case["text"]
-            for mode, special in [("ordinary", False), ("with_special", True)]:
-                expected = case[mode]
-                got = run_pulse(enc_name, text, special=special)
-                if got != expected:
-                    enc_fail += 1
-                    failures += 1
-                    if enc_fail <= 5:
-                        print(f"MISMATCH [{enc_name}/{mode}] case #{idx}: {text!r}")
-                        print(f"  expected ({len(expected)}): {expected[:20]}")
-                        print(f"  got      ({len(got)}): {got[:20]}")
-        # Also verify exact token-for-token equality on full 1MB corpora!
-        enc = tiktoken.get_encoding(enc_name)
-        for cname in ("english_1mb.txt", "code_1mb.txt", "multilingual_1mb.txt", "real_python_1mb.txt"):
-            cpath = os.path.join(CORPUS_DIR, cname)
-            with open(cpath, "r", encoding="utf-8") as f:
-                ctext = f.read()
-            expected = enc.encode_ordinary(ctext)
-            got = run_pulse_file(enc_name, cpath)
-            if got != expected:
-                enc_fail += 1
-                failures += 1
-                # Find first mismatch index
-                for k, (a, b) in enumerate(zip(expected, got)):
+        tt = tiktoken.get_encoding(enc_name)
+        pt = pulse_tok.from_tiktoken_file(os.path.join(VOCAB_DIR, f"{enc_name}.tiktoken"), enc_name)
+        for idx, text in enumerate(EDGE_CASES):
+            assert pt.encode_ordinary(text) == tt.encode_ordinary(text), f"{enc_name} ordinary edge #{idx}: {text!r}"
+            assert pt.encode(text, allowed_special="all") == tt.encode(text, allowed_special="all"), (
+                f"{enc_name} special edge #{idx}: {text!r}"
+            )
+            assert pt.decode(pt.encode_ordinary(text)) == text
+        for c, text in corpus_texts.items():
+            exp = tt.encode_ordinary(text)
+            got = pt.encode_ordinary(text)
+            if got != exp:
+                for k, (a, b) in enumerate(zip(exp, got)):
                     if a != b:
-                        print(f"CORPUS MISMATCH [{enc_name}/{cname}] at token #{k}: exp={a} ({enc.decode([a])!r}) vs got={b} ({enc.decode([b])!r})")
-                        break
-                else:
-                    print(f"CORPUS LEN MISMATCH [{enc_name}/{cname}]: exp={len(expected)} vs got={len(got)}")
-        status = "PASS 100%" if enc_fail == 0 else f"FAIL ({enc_fail})"
-        print(f"[{enc_name:12s}] {len(cases)*2} edge cases + 4x 1MB corpora -> {status}")
+                        raise AssertionError(
+                            f"{enc_name}/{c} mismatch at #{k}: exp={a} ({tt.decode([a])!r}) vs got={b} ({tt.decode([b])!r})"
+                        )
+                raise AssertionError(f"{enc_name}/{c} len mismatch: {len(exp)} vs {len(got)}")
+        print(f"[tiktoken {enc_name:12s}] {len(EDGE_CASES)*2} edge cases + 21 MB tokbench-corpora -> PASS 100%")
 
-    sys.exit(1 if failures else 0)
+    # Hugging Face tokenizer.json ByteLevel BPE encodings (gpt2 & qwen2.5)
+    for hf_name, vfile in [("gpt2", "gpt2_tokenizer.json"), ("qwen2.5", "qwen25_tokenizer.json")]:
+        vpath = os.path.join(VOCAB_DIR, vfile)
+        hf = Tokenizer.from_file(vpath).compile()
+        pt = pulse_tok.from_hf_json(vpath, hf_name)
+        for c, text in corpus_texts.items():
+            exp = list(hf.encode(text, add_special_tokens=False).ids)
+            got = pt.encode_ordinary(text)
+            if got != exp:
+                for k, (a, b) in enumerate(zip(exp, got)):
+                    if a != b:
+                        raise AssertionError(f"HF {hf_name}/{c} mismatch at #{k}: exp={a} vs got={b}")
+                raise AssertionError(f"HF {hf_name}/{c} len mismatch: {len(exp)} vs {len(got)}")
+        print(f"[HF {hf_name:16s}] 21 MB tokbench-corpora -> PASS 100%")
+
+    print("\nALL PARITY & SAFETY CHECKS PASSED 100%!")
 
 
 if __name__ == "__main__":

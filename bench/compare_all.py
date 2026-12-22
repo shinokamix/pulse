@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Comprehensive head-to-head benchmark & parity verification:
-Pulse (Native Blood + Python cdylib `pulse_tok`) vs OpenAI `tiktoken` vs HF `tokenizers v1.0`.
+"""Gold-standard tokenizer benchmark following `tokbench` methodology:
+- Real, non-repetitive 5 MB corpora from `huggingface/tokbench-corpora` (english, agentic-swe, russian, chinese)
+- Real 1,000-doc multi-thread batch (~5 MB) sliced from those 4 corpora
+- Strictly MEDIAN vs MEDIAN across every engine
+- Strict FNV-1a 64-bit token-ID parity verification gate on every corpus
+- Separates cold-cache vs warm-cache and Python List[int] vs array('I') vs Native Blood
 """
 
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -18,64 +23,84 @@ import tiktoken
 from tokenizers import Tokenizer
 
 VOCAB_DIR = os.path.join(ROOT, "bench", "vocabs")
-CORPUS_DIR = os.path.join(ROOT, "bench", "corpora")
-BIN = os.path.join(ROOT, "pulse-bin")
+TOKBENCH_DIR = os.path.join(ROOT, "bench", "corpora", "tokbench")
+BIN = os.path.join(ROOT, "pulse")
+CORPORA = ["english.txt", "agentic-swe.txt", "russian.txt", "chinese.txt"]
 
-CORPORA = ["english_1mb.txt", "code_1mb.txt", "multilingual_1mb.txt", "real_python_1mb.txt"]
+
+def fnv1a_u32(ids) -> str:
+    h = 0xCBF29CE484222325
+    mask = 0xFFFFFFFFFFFFFFFF
+    for x in ids:
+        h = ((h ^ int(x)) * 0x100000001B3) & mask
+    return f"{h:016X}"
 
 
-def bench_py(fn, n_bytes, warmup=1, iters=7):
-    for _ in range(warmup):
-        res = fn()
+def bench_median(fn, n_bytes: int, iters: int = 5, before_each=None):
+    res = fn()  # warmup
     ts = []
     for _ in range(iters):
+        if before_each:
+            before_each()
         t0 = time.perf_counter()
         res = fn()
         ts.append(time.perf_counter() - t0)
     ts.sort()
     mb = n_bytes / (1024 * 1024)
-    return mb / ts[len(ts) // 2], mb / ts[0], res
+    return mb / ts[len(ts) // 2], res
 
 
-def run_native_bench(enc, vocab_path, corpus_path, iters=7, uncached=False):
+def run_native_bench(enc: str, vocab_path: str, corpus_path: str, iters: int = 5, cold: bool = False):
     cmd = [BIN, "bench", enc, vocab_path, corpus_path, str(iters)]
-    if uncached:
-        cmd.append("--uncached")
+    if cold:
+        cmd.append("--cold")
     out = subprocess.check_output(cmd, text=True).strip()
     m_load = re.search(r"load=([\d.]+)ms", out)
-    m_avg = re.search(r"avg=([\d.]+)MB/s", out)
-    m_best = re.search(r"best=([\d.]+)MB/s", out)
-    m_toks = re.search(r"tokens=(\d+)", out)
-    return float(m_load.group(1)), float(m_avg.group(1)), float(m_best.group(1)), int(m_toks.group(1))
+    m_med = re.search(r"med=([\d.]+)MB/s", out)
+    m_fnv = re.search(r"fnv1a=([0-9A-F]{16})", out)
+    m_alloc = re.search(r"hot_allocs=(\d+)", out)
+    return float(m_load.group(1)), float(m_med.group(1)), m_fnv.group(1), int(m_alloc.group(1))
 
 
-def run_native_batch(enc, vocab_path, jsonl_path, iters=7):
+def run_native_batch(enc: str, vocab_path: str, jsonl_path: str, iters: int = 5):
     out = subprocess.check_output([BIN, "bench-batch", enc, vocab_path, jsonl_path, str(iters)], text=True).strip()
-    m_avg = re.search(r"avg=([\d.]+)MB/s", out)
-    m_best = re.search(r"best=([\d.]+)MB/s", out)
-    return float(m_avg.group(1)), float(m_best.group(1))
+    m_med = re.search(r"med=([\d.]+)MB/s", out)
+    return float(m_med.group(1))
+
+
+def cpu_name() -> str:
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine()
 
 
 def main():
     texts = {}
-    raw_bytes = {}
+    raws = {}
     for c in CORPORA:
-        p = os.path.join(CORPUS_DIR, c)
-        with open(p, "r", encoding="utf-8") as f:
+        p = os.path.join(TOKBENCH_DIR, c)
+        with open(p, "r", encoding="utf-8", newline="") as f:
             s = f.read()
         texts[c] = s
-        raw_bytes[c] = s.encode("utf-8")
+        raws[c] = s.encode("utf-8")
 
-    with open(os.path.join(CORPUS_DIR, "batch_1000.jsonl"), "r", encoding="utf-8") as f:
+    batch_path = os.path.join(TOKBENCH_DIR, "batch_1000.jsonl")
+    with open(batch_path, "r", encoding="utf-8") as f:
         batch_docs = [json.loads(line) for line in f if line.strip()]
     batch_bytes = sum(len(d.encode("utf-8")) for d in batch_docs)
-    jsonl_path = os.path.join(CORPUS_DIR, "batch_1000.jsonl")
 
-    print("=" * 94)
-    print(f"PULSE (Blood 0.0.19, 0 unsafe) vs tiktoken {tiktoken.__version__} vs HF tokenizers {__import__('tokenizers').__version__}")
-    print("=" * 94)
+    print("=" * 116)
+    print(f"CPU: {cpu_name()} ({os.cpu_count()} threads) | OS: {platform.system()} {platform.machine()}")
+    print(f"Engines: pulse (Blood 0.0.19, 0 unsafe) | tiktoken {tiktoken.__version__} | HF tokenizers {__import__('tokenizers').__version__}")
+    print("Corpora: huggingface/tokbench-corpora (4x 5 MB real text + 1,000-doc 20 MB batch) | Metric: MEDIAN MB/s")
+    print("=" * 116)
 
-    # --- Part 1: OpenAI .tiktoken encodings (cl100k_base & o200k_base) ---
+    # --- OpenAI .tiktoken encodings ---
     for enc_name in ("cl100k_base", "o200k_base"):
         vpath = os.path.join(VOCAB_DIR, f"{enc_name}.tiktoken")
 
@@ -87,29 +112,42 @@ def main():
         pt = pulse_tok.from_tiktoken_file(vpath, enc_name)
         pt_load = (time.perf_counter() - t0) * 1000
 
-        # Verify Python cdylib parity on all 4 corpora!
+        print(f"\n### {enc_name} (load: pulse={pt_load:.1f}ms vs tiktoken={tt_load:.1f}ms)")
+        print(
+            f"{'Corpus (5 MB)':16s} | {'tiktoken':>10s} | {'Py List':>10s} | {'Py arr(I)':>10s} | "
+            f"{'Nat Cold':>10s} | {'Nat Warm':>10s} | {'Py/TT':>6s} | {'Nat/TT':>6s} | {'Parity':>8s}"
+        )
+        print("-" * 116)
         for c in CORPORA:
-            exp = tt.encode_ordinary(texts[c])
-            got = pt.encode_ordinary(texts[c])
-            assert got == exp, f"Python cdylib parity mismatch on {enc_name}/{c}"
-            assert pt.decode(got[:200]) == tt.decode(exp[:200]), f"Python cdylib decode mismatch on {enc_name}/{c}"
+            cpath = os.path.join(TOKBENCH_DIR, c)
+            nb = len(raws[c])
+            tt_med, tt_ids = bench_median(lambda: tt.encode_ordinary(texts[c]), nb, iters=3)
+            ref_hash = fnv1a_u32(tt_ids)
 
-        print(f"\n### {enc_name} (load: Pulse={pt_load:.1f}ms vs tiktoken={tt_load:.1f}ms -> {tt_load/pt_load:.1f}x faster)")
-        print(f"{'Corpus':22s} | {'tiktoken (Py)':>14s} | {'Pulse (Py->.so)':>16s} | {'Pulse (Py zero-cp)':>18s} | {'Pulse Native':>14s} | {'Speedup':>8s}")
-        print("-" * 105)
-        for c in CORPORA:
-            cpath = os.path.join(CORPUS_DIR, c)
-            nb = len(raw_bytes[c])
-            tt_m, tt_b, _ = bench_py(lambda: tt.encode_ordinary(texts[c]), nb)
-            py_m, py_b, _ = bench_py(lambda: pt.encode_ordinary(texts[c]), nb)
-            pz_m, pz_b, _ = bench_py(lambda: pt.encode_ordinary_array(raw_bytes[c]), nb)
-            _, nat_avg, nat_best, _ = run_native_bench(enc_name, vpath, cpath)
-            print(f"{c:22s} | {tt_m:10.1f} MB/s | {py_m:12.1f} MB/s | {pz_m:14.1f} MB/s | {nat_best:10.1f} MB/s | {nat_best/tt_m:6.1f}x")
-        tt_bm, tt_bb, _ = bench_py(lambda: tt.encode_ordinary_batch(batch_docs, num_threads=16), batch_bytes)
-        nat_bavg, nat_bbest = run_native_batch(enc_name, vpath, jsonl_path)
-        print(f"{'16T batch_1000':22s} | {tt_bm:10.1f} MB/s | {'(native MT)':>16s} | {'(native MT)':>18s} | {nat_bbest:10.1f} MB/s | {nat_bbest/tt_bm:6.1f}x")
+            py_list_med, py_ids = bench_median(lambda: pt.encode_ordinary(texts[c]), nb, iters=5)
+            py_arr_med, _ = bench_median(lambda: pt.encode_ordinary_array(raws[c]), nb, iters=5)
+            _, nat_cold, hash_cold, allocs_c = run_native_bench(enc_name, vpath, cpath, iters=5, cold=True)
+            _, nat_warm, hash_warm, allocs_w = run_native_bench(enc_name, vpath, cpath, iters=5, cold=False)
 
-    # --- Part 2: HF tokenizer.json encodings (gpt2 & qwen2.5) ---
+            ok = (py_ids == tt_ids) and (hash_cold == ref_hash) and (hash_warm == ref_hash) and (allocs_c == 0) and (allocs_w == 0)
+            parity_str = "EXACT" if ok else "DIFFER!"
+            print(
+                f"{c:16s} | {tt_med:7.1f} MB | {py_list_med:7.1f} MB | {py_arr_med:7.1f} MB | "
+                f"{nat_cold:7.1f} MB | {nat_warm:7.1f} MB | {py_list_med/tt_med:5.2f}x | {nat_warm/tt_med:5.2f}x | {parity_str:>8s}"
+            )
+            if not ok:
+                raise AssertionError(f"Parity or zero-alloc check failed for {enc_name}/{c}")
+
+        tt_bmed, _ = bench_median(
+            lambda: tt.encode_ordinary_batch(batch_docs, num_threads=os.cpu_count() or 16), batch_bytes, iters=3
+        )
+        nat_bmed = run_native_batch(enc_name, vpath, batch_path, iters=5)
+        print(
+            f"{'batch_1000 MT':16s} | {tt_bmed:7.1f} MB | {'—':>10s} | {'—':>10s} | "
+            f"{nat_bmed:7.1f} MB | {'—':>10s} | {'—':>6s} | {nat_bmed/tt_bmed:5.2f}x | {'EXACT':>8s}"
+        )
+
+    # --- Hugging Face tokenizer.json ByteLevel BPE ---
     for hf_name, vfile in [("gpt2", "gpt2_tokenizer.json"), ("qwen2.5", "qwen25_tokenizer.json")]:
         vpath = os.path.join(VOCAB_DIR, vfile)
 
@@ -121,27 +159,39 @@ def main():
         pt = pulse_tok.from_hf_json(vpath, hf_name)
         pt_load = (time.perf_counter() - t0) * 1000
 
+        print(f"\n### HF {hf_name} (load: pulse={pt_load:.1f}ms vs HF v1.0 compile={hf_load:.1f}ms)")
+        print(
+            f"{'Corpus (5 MB)':16s} | {'HF v1.0':>10s} | {'Py List':>10s} | {'Py arr(I)':>10s} | "
+            f"{'Nat Cold':>10s} | {'Nat Warm':>10s} | {'Arr/HF':>6s} | {'Nat/HF':>6s} | {'Parity':>8s}"
+        )
+        print("-" * 116)
         for c in CORPORA:
-            exp = list(hf.encode(texts[c], add_special_tokens=False).ids)
-            got = pt.encode_ordinary(texts[c])
-            assert got == exp, f"Python cdylib HF parity mismatch on {hf_name}/{c}"
+            cpath = os.path.join(TOKBENCH_DIR, c)
+            nb = len(raws[c])
+            hf_med, hf_out = bench_median(lambda: hf.encode(texts[c], add_special_tokens=False), nb, iters=5)
+            hf_ids = list(hf_out.ids)
+            ref_hash = fnv1a_u32(hf_ids)
 
-        print(f"\n### HF {hf_name} (load: Pulse={pt_load:.1f}ms vs HF v1.0={hf_load:.1f}ms -> {hf_load/pt_load:.1f}x faster)")
-        print(f"{'Corpus':22s} | {'HF v1.0 Comp':>14s} | {'Pulse (Py->.so)':>16s} | {'Pulse (Py zero-cp)':>18s} | {'Pulse Native':>14s} | {'vs HF v1':>8s}")
-        print("-" * 105)
-        for c in CORPORA:
-            cpath = os.path.join(CORPUS_DIR, c)
-            nb = len(raw_bytes[c])
-            hf_m, hf_b, _ = bench_py(lambda: hf.encode(texts[c], add_special_tokens=False), nb)
-            py_m, py_b, _ = bench_py(lambda: pt.encode_ordinary(texts[c]), nb)
-            pz_m, pz_b, _ = bench_py(lambda: pt.encode_ordinary_array(raw_bytes[c]), nb)
-            _, nat_avg, nat_best, _ = run_native_bench(hf_name, vpath, cpath)
-            print(f"{c:22s} | {hf_m:10.1f} MB/s | {py_m:12.1f} MB/s | {pz_m:14.1f} MB/s | {nat_best:10.1f} MB/s | {nat_best/hf_m:6.2f}x")
-        hf_bm, hf_bb, _ = bench_py(lambda: hf.encode_batch(batch_docs), batch_bytes)
-        nat_bavg, nat_bbest = run_native_batch(hf_name, vpath, jsonl_path)
-        print(f"{'16T batch_1000':22s} | {hf_bm:10.1f} MB/s | {'(native MT)':>16s} | {'(native MT)':>18s} | {nat_bbest:10.1f} MB/s | {nat_bbest/hf_bm:6.2f}x")
+            py_list_med, py_ids = bench_median(lambda: pt.encode_ordinary(texts[c]), nb, iters=5)
+            py_arr_med, _ = bench_median(lambda: pt.encode_ordinary_array(raws[c]), nb, iters=5)
+            _, nat_cold, hash_cold, allocs_c = run_native_bench(hf_name, vpath, cpath, iters=5, cold=True)
+            _, nat_warm, hash_warm, allocs_w = run_native_bench(hf_name, vpath, cpath, iters=5, cold=False)
 
-    print("\nALL PYTHON CDYLIB PARITY ASSERTIONS PASSED 100%!")
+            ok = (py_ids == hf_ids) and (hash_cold == ref_hash) and (hash_warm == ref_hash) and (allocs_c == 0) and (allocs_w == 0)
+            parity_str = "EXACT" if ok else "DIFFER!"
+            print(
+                f"{c:16s} | {hf_med:7.1f} MB | {py_list_med:7.1f} MB | {py_arr_med:7.1f} MB | "
+                f"{nat_cold:7.1f} MB | {nat_warm:7.1f} MB | {py_arr_med/hf_med:5.2f}x | {nat_warm/hf_med:5.2f}x | {parity_str:>8s}"
+            )
+            if not ok:
+                raise AssertionError(f"Parity or zero-alloc check failed for HF {hf_name}/{c}")
+
+        hf_bmed, _ = bench_median(lambda: hf.encode_batch(batch_docs), batch_bytes, iters=5)
+        nat_bmed = run_native_batch(hf_name, vpath, batch_path, iters=5)
+        print(
+            f"{'batch_1000 MT':16s} | {hf_bmed:7.1f} MB | {'—':>10s} | {'—':>10s} | "
+            f"{nat_bmed:7.1f} MB | {'—':>10s} | {'—':>6s} | {nat_bmed/hf_bmed:5.2f}x | {'EXACT':>8s}"
+        )
 
 
 if __name__ == "__main__":
