@@ -29,6 +29,7 @@ __pycache__/
 # Downloaded vocabularies & generated benchmark corpora (reproducible via bench/setup_bench.py)
 bench/vocabs/
 bench/corpora/
+bench/rust_bench/target/
 
 # OS / editor noise
 .DS_Store
