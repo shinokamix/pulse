@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: linux-x86_64
+            lib_ext: so
+            wheel_plat: manylinux_2_34_x86_64
+            build_wasm: true
+          - os: macos-15
+            target: macos-arm64
+            lib_ext: dylib
+            wheel_plat: macosx_15_0_arm64
+            build_wasm: false
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang & lld (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify (check, lint, test)
+        run: |
+          blood load .
+          blood check
+          blood lint
+          blood test
+
+      - name: Build CLI, shared library, and Python wheel
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then VER="0.1.0"; fi
+          blood build pulse.main --opt 3 --lto full -o pulse
+          blood build pulse --emit cdylib --opt 3 --lto full --emit-header pulse.h -o "libpulse.${{ matrix.lib_ext }}"
+          mkdir -p dist
+          tar -czf "dist/pulse-${{ matrix.target }}.tar.gz" pulse "libpulse.${{ matrix.lib_ext }}" pulse.h
+          python3 scripts/build_wheel.py \
+            --lib "libpulse.${{ matrix.lib_ext }}" \
+            --version "$VER" \
+            --plat "${{ matrix.wheel_plat }}" \
+            --out dist
+
+      - name: Smoke-test Python wheel
+        run: |
+          python3 -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/pip install dist/pulse_tok-*.whl
+          (cd /tmp && /tmp/smoke-venv/bin/python -c 'import pulse_tok; print("wheel import OK:", pulse_tok._find_library())')
+
+      - name: Build WebAssembly
+        if: matrix.build_wasm
+        run: |
+          blood build pulse --target wasm32-unknown-unknown --emit cdylib --opt z -o pulse.wasm
+          gzip -kf pulse.wasm
+          cp pulse.wasm pulse.wasm.gz dist/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: artifacts
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*
+
+  pypi:
+    if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_PYPI == 'true'
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: wheels
+          pattern: dist-*
+          merge-multiple: true
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: wheels/
+          skip-existing: true
