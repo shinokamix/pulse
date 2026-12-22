@@ -9,16 +9,19 @@ on:
 permissions:
   contents: write
 
+env:
+  BLOOD_VERSION: "0.0.19"
+
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             target: linux-x86_64
             lib_ext: so
-            wheel_plat: manylinux_2_34_x86_64
+            wheel_plat: auto
             build_wasm: true
           - os: macos-15
             target: macos-arm64
@@ -30,16 +33,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Clang & lld (Linux)
+      - name: Install Clang 18+ and lld (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld
+          clang --version
+          wasm-ld --version
 
       - name: Install Blood
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Verify (check, lint, test)
@@ -55,19 +60,61 @@ jobs:
           if [ "$GITHUB_REF_TYPE" != "tag" ]; then VER="0.1.0"; fi
           blood build pulse.main --opt 3 --lto full -o pulse
           blood build pulse --emit cdylib --opt 3 --lto full --emit-header pulse.h -o "libpulse.${{ matrix.lib_ext }}"
-          mkdir -p dist
+
+          PLAT="${{ matrix.wheel_plat }}"
+          if [ "$PLAT" = "auto" ]; then
+            MAX_GLIBC="$(objdump -T libpulse.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -V | tail -n1)"
+            MAJ="$(echo "$MAX_GLIBC" | cut -d. -f1)"
+            MIN="$(echo "$MAX_GLIBC" | cut -d. -f2)"
+            PLAT="manylinux_${MAJ}_${MIN}_x86_64"
+            echo "Detected max GLIBC symbol: ${MAX_GLIBC} -> wheel tag: ${PLAT}"
+          fi
+
+          mkdir -p dist wheels
           tar -czf "dist/pulse-${{ matrix.target }}.tar.gz" pulse "libpulse.${{ matrix.lib_ext }}" pulse.h
           python3 scripts/build_wheel.py \
             --lib "libpulse.${{ matrix.lib_ext }}" \
             --version "$VER" \
-            --plat "${{ matrix.wheel_plat }}" \
-            --out dist
+            --plat "$PLAT" \
+            --out wheels
+          cp wheels/*.whl dist/
 
-      - name: Smoke-test Python wheel
+      - name: Smoke-test Python wheel (load, encode, decode, thread-safety)
         run: |
           python3 -m venv /tmp/smoke-venv
-          /tmp/smoke-venv/bin/pip install dist/pulse_tok-*.whl
-          (cd /tmp && /tmp/smoke-venv/bin/python -c 'import pulse_tok; print("wheel import OK:", pulse_tok._find_library())')
+          /tmp/smoke-venv/bin/pip install wheels/pulse_tok-*.whl
+          (cd /tmp && /tmp/smoke-venv/bin/python - <<'EOF'
+          import base64, tempfile, threading
+          import pulse_tok
+
+          # Build a minimal valid byte-level .tiktoken vocab in /tmp (offline-safe)
+          with tempfile.NamedTemporaryFile("w", suffix=".tiktoken", delete=False) as f:
+              for b in range(256):
+                  f.write(f"{base64.b64encode(bytes([b])).decode()} {b}\n")
+              f.write(f"{base64.b64encode(b'hello').decode()} 256\n")
+              vpath = f.name
+
+          enc = pulse_tok.from_tiktoken_file(vpath, "cl100k_base")
+          assert enc.encode("hello") == [256]
+          assert enc.decode([256]) == "hello"
+
+          # Verify worker-thread safety
+          errs = []
+          def worker():
+              try:
+                  assert enc.encode("hello") == [256]
+                  assert enc.decode([256]) == "hello"
+                  arr = enc.encode_ordinary_array(b"hello")
+                  assert list(arr) == [256]
+              except Exception as exc:
+                  errs.append(exc)
+          t = threading.Thread(target=worker)
+          t.start()
+          t.join()
+          assert not errs, f"Worker thread failed: {errs}"
+          print("Wheel smoke test PASS:", pulse_tok._find_library())
+          EOF
+          )
 
       - name: Build WebAssembly
         if: matrix.build_wasm
@@ -76,11 +123,17 @@ jobs:
           gzip -kf pulse.wasm
           cp pulse.wasm pulse.wasm.gz dist/
 
-      - name: Upload artifacts
+      - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
           path: dist/*
+
+      - name: Upload Python wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.target }}
+          path: wheels/*.whl
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -90,6 +143,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+          pattern: dist-*
           merge-multiple: true
 
       - name: Generate SHA256SUMS
@@ -112,7 +166,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: wheels
-          pattern: dist-*
+          pattern: wheels-*
           merge-multiple: true
 
       - uses: pypa/gh-action-pypi-publish@release/v1

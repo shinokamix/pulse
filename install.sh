@@ -9,20 +9,30 @@ REPO="${PULSE_REPO:-shinokamix/pulse}"
 VERSION="${PULSE_VERSION:-latest}"
 BIN_DIR="${PULSE_BIN_DIR:-$HOME/.local/bin}"
 
+require_arg() {
+  if [ "$2" -lt 2 ]; then
+    echo "error: option $1 requires a value" >&2
+    exit 2
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --repo) REPO="$2"; shift 2 ;;
-    --version) VERSION="$2"; shift 2 ;;
-    --dir) BIN_DIR="$2"; shift 2 ;;
+    --repo) require_arg "$1" "$#"; REPO="$2"; shift 2 ;;
+    --repo=*) REPO="${1#*=}"; shift ;;
+    --version) require_arg "$1" "$#"; VERSION="$2"; shift 2 ;;
+    --version=*) VERSION="${1#*=}"; shift ;;
+    --dir) require_arg "$1" "$#"; BIN_DIR="$2"; shift 2 ;;
+    --dir=*) BIN_DIR="${1#*=}"; shift ;;
     -h|--help)
-      echo "usage: install.sh --repo OWNER/REPO [--version vX.Y.Z|latest] [--dir DIR]"
+      echo "usage: install.sh [--repo OWNER/REPO] [--version vX.Y.Z|latest] [--dir DIR]"
       exit 0
       ;;
-    *) echo "unknown option: $1" >&2; exit 2 ;;
+    *) echo "error: unknown option: $1" >&2; exit 2 ;;
   esac
 done
 
-[ -n "$REPO" ] || { echo "error: set PULSE_REPO=owner/pulse or pass --repo owner/pulse" >&2; exit 2; }
+[ -n "$REPO" ] || { echo "error: repository must not be empty" >&2; exit 2; }
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -60,3 +70,8 @@ tar -xzf "${TMP}/${ARCHIVE}" -C "$TMP" pulse
 mkdir -p "$BIN_DIR"
 install -m 755 "${TMP}/pulse" "${BIN_DIR}/pulse"
 echo "Installed pulse -> ${BIN_DIR}/pulse"
+
+case ":${PATH}:" in
+  *":${BIN_DIR}:"*) ;;
+  *) echo "Note: add ${BIN_DIR} to your PATH: export PATH=\"${BIN_DIR}:\$PATH\"" ;;
+esac

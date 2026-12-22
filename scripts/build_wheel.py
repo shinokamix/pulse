@@ -69,7 +69,9 @@ def main():
             records.append(f"{arcname},sha256={sha256_b64(data)},{len(data)}")
         rec_name = f"{dist_info}/RECORD"
         records.append(f"{rec_name},,")
-        zf.writestr(rec_name, ("\n".join(records) + "\n").encode("utf-8"))
+        zi_rec = zipfile.ZipInfo(rec_name)
+        zi_rec.external_attr = (0o644 & 0xFFFF) << 16
+        zf.writestr(zi_rec, ("\n".join(records) + "\n").encode("utf-8"))
 
     print(f"Built {whl_path} ({os.path.getsize(whl_path):,} bytes)")
 
