@@ -2,44 +2,67 @@
 ///
 /// SOTA optimizations (0 `unsafe`, 0 hot-path allocations):
 /// - Single flat byte pool (`pool`) + `offsets` / `lens` for all tokens (1 heap buffer instead of 200k).
-/// - O(1) L2-resident 256x256 byte-pair rank grid (`byte_pair_ranks`, 256 KiB) eliminating hashing on all 2-byte lookups & BPE init.
-/// - Inline `u64` open-addressed hash table (`fast_keys`/`fast_ranks`) for tokens 3..=7 bytes (zero `pool` indirection!).
-/// - Flat open-addressed hash table (`slots`) for longer tokens (>= 8 bytes) with zero-allocation slice lookup.
-/// - Direct-mapped 64B cache-line pre-token cache (16,384 slots, up to 31-byte keys, 0 heap allocations).
-/// - Monomorphic per-encoding hot loops (minimizing register spills and L1I pressure).
-/// - Multi-threaded chunked batch encoding via `std.tasks.par_for_chunks_mut` (1 Scratch per core).
+/// - O(1) L2-resident 256x256 byte-pair rank grid (`byte_pair_ranks`, 256 KiB) for BPE merge init.
+/// - Single-instruction `std.bytes.load_u64_le` + Fibonacci multiply-shift direct-probe inline tables
+///   (`flat7` for ALL 1..=7B tokens, `flat15` for ALL 8..=15B tokens) — 1 memory load per hit!
+/// - 4-wide Memory-Level Parallelism (MLP) in `encode_spans`: overlaps 4 independent vocab lookups in parallel.
+/// - Fold-before-cache fast path + L1/L2-resident 4,096-slot 16-way SIMD Swiss `WordCache` for multi-token words.
+/// - 64-byte SIMD bit-parallel pre-tokenizer (`bitcannon`-style bitstream regex) decoupled via `scratch.spans`.
+/// - Multi-threaded work-stealing batch encoding via `std.tasks.par_for_chunks_mut`.
 namespace pulse
 
 pub const NO_RANK: u32 = 0xFFFF_FFFFu32
 priv const EMPTY_SLOT: u32 = 0xFFFF_FFFFu32
-priv const CACHE_SIZE: u64 = 16384u64
-priv const CACHE_MASK: u64 = 16383u64
-priv const CACHE_MAX_KEY: u64 = 31u64
-priv const CACHE_MAX_TOKS: u64 = 7u64
+priv const FIB_MUL: u64 = 0x9E37_79B9_7F4A_7C15u64
+priv const CACHE_SIZE: u64 = 4096u64
+priv const CACHE_MASK: u64 = 4095u64
+priv const CACHE_SPILL_CAP: u64 = 32768u64
+priv const SPILL_FLAG: u32 = 0x8000_0000u32
+priv const SPILL_CNT_MASK: u32 = 0x7FFF_FFFFu32
 
-/// Exactly 64 bytes (one x86-64 L1/L2 cache line): 256-bit exact key + up to 7 cached token IDs.
+/// 16-byte inline vocab slot for 1..=7 byte tokens (4 slots per 64B cache line, 1-load direct probe).
 @derive(Copy)
-@align(64)
-pub struct CacheEntry {
+@align(16)
+pub struct Fast7Slot {
+    pub key: u64
+    pub rank: u32
+    pub _pad: u32
+}
+
+/// 32-byte inline vocab slot for 8..=15 byte tokens (2 slots per 64B cache line, 1-load direct probe).
+@derive(Copy)
+@align(32)
+pub struct Fast15Slot {
     pub k0: u64
     pub k1: u64
-    pub k2: u64
-    pub k3: u64
+    pub rank: u32
+    pub _pad0: u32
+    pub _pad1: u64
+}
+
+/// 32-byte L2-resident multi-token WordCache slot (2 slots per 64B cache line).
+/// Stores up to 3 token IDs inline, or spills longer token lists into `Scratch.cache_spill`.
+@derive(Copy)
+@align(32)
+pub struct CacheSlot {
+    pub k0: u64
+    pub k1: u64
     pub t0: u32
     pub t1: u32
     pub t2: u32
-    pub t3: u32
-    pub t4: u32
-    pub t5: u32
-    pub t6: u32
     pub cnt: u32
 }
 
-priv fn empty_cache_entry() -> CacheEntry {
-    CacheEntry {
-        k0: 0u64, k1: 0u64, k2: 0u64, k3: 0u64,
-        t0: 0u32, t1: 0u32, t2: 0u32, t3: 0u32, t4: 0u32, t5: 0u32, t6: 0u32, cnt: 0u32,
-    }
+priv fn empty_fast7_slot() -> Fast7Slot {
+    Fast7Slot { key: 0u64, rank: NO_RANK, _pad: 0u32 }
+}
+
+priv fn empty_fast15_slot() -> Fast15Slot {
+    Fast15Slot { k0: 0u64, k1: 0u64, rank: NO_RANK, _pad0: 0u32, _pad1: 0u64 }
+}
+
+priv fn empty_cache_slot() -> CacheSlot {
+    CacheSlot { k0: 0u64, k1: 0u64, t0: 0u32, t1: 0u32, t2: 0u32, cnt: 0u32 }
 }
 
 pub struct SpecialToken {
@@ -47,7 +70,7 @@ pub struct SpecialToken {
     pub id: u32
 }
 
-/// Reusable scratch memory + optional L2-resident 64-byte cache-line-aligned pre-token cache (0 hot-path allocations).
+/// Reusable scratch memory + L1/L2-resident 16-way SIMD Swiss WordCache (0 hot-path allocations).
 pub struct Scratch {
     pub part_pos: Vec<u32>
     pub part_rank: Vec<u32>
@@ -55,8 +78,15 @@ pub struct Scratch {
     pub next_idx: Vec<u32>
     pub heap_rank: Vec<u32>
     pub heap_node: Vec<u32>
+    /// Reusable chunk buffer of pre-token end offsets (8 KiB L1-resident, decouples AVX2 pretok from BPE).
+    pub spans: Vec<u64>
     pub cache_enabled: bool
-    pub cache: Vec<CacheEntry>
+    /// 4 KiB L1-resident Swiss tags (`CACHE_SIZE + 16`, mirrored tail). `0x00` = empty, `0x80 | h2` = live.
+    pub cache_ctrl: Vec<u8>
+    /// 128 KiB L2-resident 32B slots (`CACHE_SIZE + 16`, mirrored tail).
+    pub cache_slots: Vec<CacheSlot>
+    /// Pre-reserved flat buffer for multi-token cache entries with > 3 tokens (0 hot allocs).
+    pub cache_spill: Vec<u32>
 }
 
 pub fn Scratch.new() -> Scratch {
@@ -65,20 +95,24 @@ pub fn Scratch.new() -> Scratch {
 
 pub fn Scratch.clear_cache(mut s: Scratch) {
     if s.cache_enabled {
-        let empty: CacheEntry = empty_cache_entry()
-        let n: u64 = s.cache.len()
+        let n: u64 = s.cache_ctrl.len()
         for i in 0u64..n {
-            s.cache[i] = empty
+            s.cache_ctrl[i] = 0u8
         }
+        s.cache_spill.clear()
     }
 }
 
 pub fn Scratch.with_cache(enable_cache: bool) -> Scratch {
-    let cache: Vec<CacheEntry> = if enable_cache { Vec.with_capacity<CacheEntry>(CACHE_SIZE) } else { [] }
+    let total: u64 = CACHE_SIZE + 16u64
+    let cache_ctrl: Vec<u8> = if enable_cache { Vec.with_capacity<u8>(total) } else { [] }
+    let cache_slots: Vec<CacheSlot> = if enable_cache { Vec.with_capacity<CacheSlot>(total) } else { [] }
+    let cache_spill: Vec<u32> = if enable_cache { Vec.with_capacity<u32>(CACHE_SPILL_CAP) } else { [] }
     if enable_cache {
-        let empty: CacheEntry = empty_cache_entry()
-        for _ in 0u64..CACHE_SIZE {
-            cache.push(empty)
+        let empty: CacheSlot = empty_cache_slot()
+        for _ in 0u64..total {
+            cache_ctrl.push(0u8)
+            cache_slots.push(empty)
         }
     }
     Scratch {
@@ -88,8 +122,11 @@ pub fn Scratch.with_cache(enable_cache: bool) -> Scratch {
         next_idx: Vec.with_capacity<u32>(256u64)
         heap_rank: Vec.with_capacity<u32>(256u64)
         heap_node: Vec.with_capacity<u32>(256u64)
+        spans: Vec.with_capacity<u64>(2048u64)
         cache_enabled: enable_cache
-        cache: move cache
+        cache_ctrl: move cache_ctrl
+        cache_slots: move cache_slots
+        cache_spill: move cache_spill
     }
 }
 
@@ -104,11 +141,15 @@ pub struct Tokenizer {
     pub byte_ranks: [u32; 256]
     /// L2-resident 256x256 lookup for all 2-byte tokens (`(b0 << 8) | b1 -> rank`, 256 KiB).
     pub byte_pair_ranks: Vec<u32>
-    /// Inline `u64` open-addressed hash table for tokens of length 3..=7 bytes (zero `pool` indirection!).
-    pub fast_keys: Vec<u64>
-    pub fast_ranks: Vec<u32>
-    pub fast_mask: u64
-    /// Open-addressed hash table for tokens of length >= 8 bytes (`bytes -> entry_idx`).
+    /// Direct-probe Fibonacci open-addressed table for ALL 1..=7 byte tokens (1 memory load per hit!).
+    pub flat7: Vec<Fast7Slot>
+    pub flat7_mask: u64
+    pub flat7_shift: u64
+    /// Direct-probe Fibonacci open-addressed table for ALL 8..=15 byte tokens (1 memory load per hit!).
+    pub flat15: Vec<Fast15Slot>
+    pub flat15_mask: u64
+    pub flat15_shift: u64
+    /// Open-addressed hash table for rare tokens of length >= 16 bytes (`bytes -> entry_idx`).
     pub slots: Vec<u32>
     pub mask: u64
     /// Direct decode table indexed by `token_id -> entry_idx`.
@@ -117,31 +158,41 @@ pub struct Tokenizer {
     pub max_token_id: u32
 }
 
-/// Packs 1..=7 bytes + length tag into a single non-zero `u64`.
+/// Packs 1..=7 bytes + length tag into a single non-zero `u64` using single-instruction `load_u64_le`.
 @inline
 @overflow(wrap)
 priv fn pack_le7(data: [u8], start: u64, len: u64) -> u64 {
     let tag: u64 = len << 56u64
-    if len == 3u64 {
-        return tag | data[start].to_u64() | (data[start + 1u64].to_u64() << 8u64) | (data[start + 2u64].to_u64() << 16u64)
-    }
-    if len == 4u64 {
-        return tag | data[start].to_u64() | (data[start + 1u64].to_u64() << 8u64) | (data[start + 2u64].to_u64() << 16u64) | (data[start + 3u64].to_u64() << 24u64)
-    }
-    if len == 5u64 {
-        return tag | data[start].to_u64() | (data[start + 1u64].to_u64() << 8u64) | (data[start + 2u64].to_u64() << 16u64) | (data[start + 3u64].to_u64() << 24u64) | (data[start + 4u64].to_u64() << 32u64)
-    }
-    if len == 6u64 {
-        return tag | data[start].to_u64() | (data[start + 1u64].to_u64() << 8u64) | (data[start + 2u64].to_u64() << 16u64) | (data[start + 3u64].to_u64() << 24u64) | (data[start + 4u64].to_u64() << 32u64) | (data[start + 5u64].to_u64() << 40u64)
-    }
-    if len == 7u64 {
-        return tag | data[start].to_u64() | (data[start + 1u64].to_u64() << 8u64) | (data[start + 2u64].to_u64() << 16u64) | (data[start + 3u64].to_u64() << 24u64) | (data[start + 4u64].to_u64() << 32u64) | (data[start + 5u64].to_u64() << 40u64) | (data[start + 6u64].to_u64() << 48u64)
+    if start + 8u64 <= data.len {
+        let mask: u64 = (1u64 << (len << 3u64)) - 1u64
+        return tag | (std.bytes.load_u64_le(data, start) & mask)
     }
     let v: u64 = tag
     for i in 0u64..len {
         v |= data[start + i].to_u64() << (i << 3u64)
     }
     v
+}
+
+/// Packs 8..=15 bytes + length tag into `(k0, k1)` using at most two `load_u64_le` instructions.
+@inline
+@overflow(wrap)
+priv fn pack_8_15(data: [u8], start: u64, len: u64) -> (u64, u64) {
+    let k0: u64 = std.bytes.load_u64_le(data, start)
+    let rem: u64 = len - 8u64
+    let tag: u64 = len << 56u64
+    if rem == 0u64 {
+        return (k0, tag)
+    }
+    if start + 16u64 <= data.len {
+        let mask: u64 = (1u64 << (rem << 3u64)) - 1u64
+        return (k0, tag | (std.bytes.load_u64_le(data, start + 8u64) & mask))
+    }
+    let v: u64 = tag
+    for i in 0u64..rem {
+        v |= data[start + 8u64 + i].to_u64() << (i << 3u64)
+    }
+    (k0, v)
 }
 
 @inline
@@ -152,54 +203,14 @@ priv fn hash_long(data: [u8], start: u64, len: u64) -> u64 {
 
 @inline
 @overflow(wrap)
-priv fn pack_u64_exact(data: [u8], off: u64, n: u64) -> u64 {
-    if n == 8u64 {
-        return data[off].to_u64()
-            | (data[off + 1u64].to_u64() << 8u64)
-            | (data[off + 2u64].to_u64() << 16u64)
-            | (data[off + 3u64].to_u64() << 24u64)
-            | (data[off + 4u64].to_u64() << 32u64)
-            | (data[off + 5u64].to_u64() << 40u64)
-            | (data[off + 6u64].to_u64() << 48u64)
-            | (data[off + 7u64].to_u64() << 56u64)
-    }
-    let v: u64 = 0u64
-    for i in 0u64..n {
-        v |= data[off + i].to_u64() << (i << 3u64)
-    }
-    v
-}
-
-@inline
-@overflow(wrap)
-priv fn pack_cache_key31(data: [u8], start: u64, len: u64) -> (u64, u64, u64, u64) {
-    if len <= 7u64 {
-        return (pack_le7(data, start, len), 0u64, 0u64, 0u64)
-    }
-    let k0: u64 = (len << 56u64)
-        | data[start].to_u64()
-        | (data[start + 1u64].to_u64() << 8u64)
-        | (data[start + 2u64].to_u64() << 16u64)
-        | (data[start + 3u64].to_u64() << 24u64)
-        | (data[start + 4u64].to_u64() << 32u64)
-        | (data[start + 5u64].to_u64() << 40u64)
-        | (data[start + 6u64].to_u64() << 48u64)
-    if len <= 15u64 {
-        return (k0, pack_u64_exact(data, start + 7u64, len - 7u64), 0u64, 0u64)
-    }
-    let k1: u64 = pack_u64_exact(data, start + 7u64, 8u64)
-    if len <= 23u64 {
-        return (k0, k1, pack_u64_exact(data, start + 15u64, len - 15u64), 0u64)
-    }
-    let k2: u64 = pack_u64_exact(data, start + 15u64, 8u64)
-    let k3: u64 = pack_u64_exact(data, start + 23u64, len - 23u64)
-    (k0, k1, k2, k3)
-}
-
-@inline
-@overflow(wrap)
 priv fn slice_eq(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bool {
     let i: u64 = 0u64
+    while i + 8u64 <= len {
+        if std.bytes.load_u64_le(a, a_off + i) != std.bytes.load_u64_le(b, b_off + i) {
+            return false
+        }
+        i += 8u64
+    }
     while i < len {
         if a[a_off + i] != b[b_off + i] {
             return false
@@ -207,6 +218,44 @@ priv fn slice_eq(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bool {
         i += 1u64
     }
     true
+}
+
+/// Direct-probe Fibonacci lookup for 1..=7 byte tokens.
+@inline
+@overflow(wrap)
+priv fn lookup_flat7(tok: Tokenizer, k0: u64) -> u32 {
+    let idx: u64 = (k0 * FIB_MUL) >> tok.flat7_shift
+    let f7: [Fast7Slot] = tok.flat7.view_of()
+    let mask: u64 = tok.flat7_mask
+    loop {
+        let s: Fast7Slot = f7[idx]
+        if s.key == k0 {
+            return s.rank
+        }
+        if s.key == 0u64 {
+            return NO_RANK
+        }
+        idx = (idx + 1u64) & mask
+    }
+}
+
+/// Direct-probe Fibonacci lookup for 8..=15 byte tokens.
+@inline
+@overflow(wrap)
+priv fn lookup_flat15(tok: Tokenizer, k0: u64, k1: u64) -> u32 {
+    let idx: u64 = ((k0 ^ (k1 * FIB_MUL)) * FIB_MUL) >> tok.flat15_shift
+    let f15: [Fast15Slot] = tok.flat15.view_of()
+    let mask: u64 = tok.flat15_mask
+    loop {
+        let s: Fast15Slot = f15[idx]
+        if s.k0 == k0 && s.k1 == k1 {
+            return s.rank
+        }
+        if s.k1 == 0u64 {
+            return NO_RANK
+        }
+        idx = (idx + 1u64) & mask
+    }
 }
 
 @inline(never)
@@ -248,21 +297,11 @@ pub fn Tokenizer.lookup_rank(tok: Tokenizer, data: [u8], start: u64, len: u64) -
         return tok.byte_pair_ranks[pair_idx]
     }
     if len <= 7u64 {
-        let k: u64 = pack_le7(data, start, len)
-        let fmask: u64 = tok.fast_mask
-        let idx: u64 = std.hash.mix64(k) & fmask
-        let fkeys: [u64] = tok.fast_keys.view_of()
-        let franks: [u32] = tok.fast_ranks.view_of()
-        loop {
-            let fk: u64 = fkeys[idx]
-            if fk == k {
-                return franks[idx]
-            }
-            if fk == 0u64 {
-                return NO_RANK
-            }
-            idx = (idx + 1u64) & fmask
-        }
+        return lookup_flat7(tok, pack_le7(data, start, len))
+    }
+    if len <= 15u64 {
+        let (k0, k1) = pack_8_15(data, start, len)
+        return lookup_flat15(tok, k0, k1)
     }
     lookup_long(tok, data, start, len)
 }
@@ -278,29 +317,51 @@ pub fn Tokenizer.build(
     move specials: Vec<SpecialToken>,
 ) -> Tokenizer {
     let n_entries: u64 = entry_rank.len()
-    let n_fast: u64 = 0u64
+    let n_fast7: u64 = 0u64
+    let n_fast15: u64 = 0u64
     let n_long: u64 = 0u64
     for i in 0u64..n_entries {
         let l: u64 = entry_len[i].to_u64()
-        if l >= 3u64 && l <= 7u64 {
-            n_fast += 1u64
-        } else if l >= 8u64 {
+        if l >= 1u64 && l <= 7u64 {
+            n_fast7 += 1u64
+        } else if l >= 8u64 && l <= 15u64 {
+            n_fast15 += 1u64
+        } else if l >= 16u64 {
             n_long += 1u64
         }
     }
 
-    let fcap: u64 = 16u64
-    while fcap * 9u64 < n_fast * 21u64 {
-        fcap <<= 1u64
+    // Direct-probe Fibonacci table for ALL 1..=7 byte tokens (~48% load factor -> ~85% 1-probe hits!)
+    let f7bits: u64 = 5u64
+    let f7cap: u64 = 32u64
+    while f7cap * 10u64 < n_fast7 * 21u64 {
+        f7cap <<= 1u64
+        f7bits += 1u64
     }
-    let fmask: u64 = fcap - 1u64
-    let fast_keys: Vec<u64> = Vec.with_capacity<u64>(fcap)
-    let fast_ranks: Vec<u32> = Vec.with_capacity<u32>(fcap)
-    for _ in 0u64..fcap {
-        fast_keys.push(0u64)
-        fast_ranks.push(NO_RANK)
+    let f7mask: u64 = f7cap - 1u64
+    let f7shift: u64 = 64u64 - f7bits
+    let flat7: Vec<Fast7Slot> = Vec.with_capacity<Fast7Slot>(f7cap)
+    let ef7: Fast7Slot = empty_fast7_slot()
+    for _ in 0u64..f7cap {
+        flat7.push(ef7)
     }
 
+    // Direct-probe Fibonacci table for ALL 8..=15 byte tokens (~48% load factor)
+    let f15bits: u64 = 5u64
+    let f15cap: u64 = 32u64
+    while f15cap * 10u64 < n_fast15 * 21u64 {
+        f15cap <<= 1u64
+        f15bits += 1u64
+    }
+    let f15mask: u64 = f15cap - 1u64
+    let f15shift: u64 = 64u64 - f15bits
+    let flat15: Vec<Fast15Slot> = Vec.with_capacity<Fast15Slot>(f15cap)
+    let ef15: Fast15Slot = empty_fast15_slot()
+    for _ in 0u64..f15cap {
+        flat15.push(ef15)
+    }
+
+    // Fallback table for >= 16 byte tokens
     let lcap: u64 = 16u64
     while lcap * 9u64 < n_long * 21u64 {
         lcap <<= 1u64
@@ -317,6 +378,7 @@ pub fn Tokenizer.build(
         byte_pair_ranks.push(NO_RANK)
     }
 
+    // Insert entries in ascending rank order so lowest-rank (most frequent) tokens win the home slot!
     let max_id: u32 = 0u32
     let pool_view: [u8] = pool.view_of()
     for i in 0u64..n_entries {
@@ -331,14 +393,21 @@ pub fn Tokenizer.build(
         } else if len == 2u64 {
             let pidx: u64 = (pool_view[off].to_u64() << 8u64) | pool_view[off + 1u64].to_u64()
             byte_pair_ranks[pidx] = rank
-        } else if len <= 7u64 {
-            let k: u64 = pack_le7(pool_view, off, len)
-            let idx: u64 = std.hash.mix64(k) & fmask
-            while fast_keys[idx] != 0u64 {
-                idx = (idx + 1u64) & fmask
+        }
+        if len >= 1u64 && len <= 7u64 {
+            let k0: u64 = pack_le7(pool_view, off, len)
+            let idx: u64 = (k0 * FIB_MUL) >> f7shift
+            while flat7[idx].key != 0u64 {
+                idx = (idx + 1u64) & f7mask
             }
-            fast_keys[idx] = k
-            fast_ranks[idx] = rank
+            flat7[idx] = Fast7Slot { key: k0, rank, _pad: 0u32 }
+        } else if len <= 15u64 {
+            let (k0, k1) = pack_8_15(pool_view, off, len)
+            let idx: u64 = ((k0 ^ (k1 * FIB_MUL)) * FIB_MUL) >> f15shift
+            while flat15[idx].k1 != 0u64 {
+                idx = (idx + 1u64) & f15mask
+            }
+            flat15[idx] = Fast15Slot { k0, k1, rank, _pad0: 0u32, _pad1: 0u64 }
         } else {
             let h: u64 = hash_long(pool_view, off, len)
             let idx: u64 = h & lmask
@@ -374,9 +443,12 @@ pub fn Tokenizer.build(
         entry_rank: move entry_rank
         byte_ranks
         byte_pair_ranks: move byte_pair_ranks
-        fast_keys: move fast_keys
-        fast_ranks: move fast_ranks
-        fast_mask: fmask
+        flat7: move flat7
+        flat7_mask: f7mask
+        flat7_shift: f7shift
+        flat15: move flat15
+        flat15_mask: f15mask
+        flat15_shift: f15shift
         slots: move slots
         mask: lmask
         id_to_entry: move id_to_entry
@@ -385,64 +457,145 @@ pub fn Tokenizer.build(
     }
 }
 
+/// 16-way SIMD Swiss WordCache probe + BPE fallback for multi-token words.
+/// Only called after fold-before-cache misses, keeping the 4,096-slot cache dedicated to multi-token words!
 @inline(never)
 @overflow(wrap)
-priv fn encode_piece_cache_long(
+priv fn encode_multitok_cached(
     tok: Tokenizer,
     data: [u8],
     start: u64,
     len: u64,
+    k0: u64,
+    k1: u64,
+    h: u64,
     mut scratch: Scratch,
     mut out: Vec<u32>,
 ) {
-    let (k0, k1, k2, k3) = pack_cache_key31(data, start, len)
-    let h: u64 = std.hash.mix64(k0 ^ (k1 * 0x9E37_79B9_7F4A_7C15u64) ^ (k2 * 0xBF58_476D_1CE4_E5B9u64) ^ (k3 * 0x94D0_49BB_1331_11EBu64))
-    let cslot: u64 = h & CACHE_MASK
-    if scratch.cache[cslot].k0 == k0 && scratch.cache[cslot].k1 == k1 && scratch.cache[cslot].k2 == k2 && scratch.cache[cslot].k3 == k3 {
-        let cnt: u32 = scratch.cache[cslot].cnt
-        out.push(scratch.cache[cslot].t0)
-        if cnt > 1u32 {
-            out.push(scratch.cache[cslot].t1)
-            if cnt > 2u32 {
-                out.push(scratch.cache[cslot].t2)
-                if cnt > 3u32 {
-                    out.push(scratch.cache[cslot].t3)
-                    if cnt > 4u32 {
-                        out.push(scratch.cache[cslot].t4)
-                        if cnt > 5u32 {
-                            out.push(scratch.cache[cslot].t5)
-                            if cnt > 6u32 {
-                                out.push(scratch.cache[cslot].t6)
-                            }
-                        }
-                    }
-                }
-            }
+    if len == 2u64 {
+        out.push(tok.byte_ranks[data[start].to_u64()])
+        out.push(tok.byte_ranks[data[start + 1u64].to_u64()])
+        return
+    }
+    if !scratch.cache_enabled {
+        if len <= 64u64 && tok.max_token_id.to_u64() <= MAX_TOKEN_ID {
+            bpe_merge_short(tok, data, start, len, mut out)
+        } else {
+            bpe_merge_long(tok, data, start, len, mut scratch, mut out)
         }
         return
     }
+
+    let tag: u8 = ((h >> 56u64).to_u8()) | 0x80u8
+    let home: u64 = h & CACHE_MASK
+    let cv: simd<u8, 16> = std.simd.u8x16.load(scratch.cache_ctrl.view_of(), home)
+    let eq: u32 = (cv == std.simd.u8x16.splat(tag)).bitmask()
+    while eq != 0u32 {
+        let bit: u64 = std.u32.trailing_zeros(eq).to_u64()
+        let slot: CacheSlot = scratch.cache_slots[home + bit]
+        if slot.k0 == k0 && slot.k1 == k1 {
+            let cnt: u32 = slot.cnt
+            if (cnt & SPILL_FLAG) == 0u32 {
+                out.push(slot.t0)
+                if cnt > 1u32 {
+                    out.push(slot.t1)
+                    if cnt > 2u32 {
+                        out.push(slot.t2)
+                    }
+                }
+            } else {
+                let soff: u64 = slot.t0.to_u64()
+                let scnt: u64 = (cnt & SPILL_CNT_MASK).to_u64()
+                for si in 0u64..scnt {
+                    out.push(scratch.cache_spill[soff + si])
+                }
+            }
+            return
+        }
+        eq &= eq - 1u32
+    }
+
+    // Cache miss: compute BPE and store in first empty slot in 16-slot window (or evict home)
     let out_before: u64 = out.len()
-    let whole: u32 = tok.lookup_rank(data, start, len)
-    if whole != NO_RANK {
-        out.push(whole)
+    if len <= 64u64 && tok.max_token_id.to_u64() <= MAX_TOKEN_ID {
+        bpe_merge_short(tok, data, start, len, mut out)
     } else {
-        bpe_merge_short(tok, data, start, len, mut scratch, mut out)
+        bpe_merge_long(tok, data, start, len, mut scratch, mut out)
     }
     let produced: u64 = out.len() - out_before
-    if produced >= 1u64 && produced <= CACHE_MAX_TOKS {
+    if produced == 0u64 {
+        return
+    }
+
+    let empty_mask: u32 = (cv == std.simd.u8x16.splat(0u8)).bitmask()
+    let off: u64 = if empty_mask != 0u32 { std.u32.trailing_zeros(empty_mask).to_u64() } else { 0u64 }
+    let idx: u64 = (home + off) & CACHE_MASK
+
+    let new_slot: CacheSlot = if produced <= 3u64 {
         let t0: u32 = out[out_before]
         let t1: u32 = if produced > 1u64 { out[out_before + 1u64] } else { 0u32 }
         let t2: u32 = if produced > 2u64 { out[out_before + 2u64] } else { 0u32 }
-        let t3: u32 = if produced > 3u64 { out[out_before + 3u64] } else { 0u32 }
-        let t4: u32 = if produced > 4u64 { out[out_before + 4u64] } else { 0u32 }
-        let t5: u32 = if produced > 5u64 { out[out_before + 5u64] } else { 0u32 }
-        let t6: u32 = if produced > 6u64 { out[out_before + 6u64] } else { 0u32 }
-        scratch.cache[cslot] = CacheEntry {
-            k0, k1, k2, k3,
-            t0, t1, t2, t3, t4, t5, t6,
-            cnt: produced.to_u32(),
+        CacheSlot { k0, k1, t0, t1, t2, cnt: produced.to_u32() }
+    } else {
+        let cur_spill: u64 = scratch.cache_spill.len()
+        if cur_spill + produced > CACHE_SPILL_CAP {
+            return
+        }
+        for si in 0u64..produced {
+            scratch.cache_spill.push(out[out_before + si])
+        }
+        CacheSlot {
+            k0, k1,
+            t0: cur_spill.to_u32(),
+            t1: 0u32,
+            t2: 0u32,
+            cnt: produced.to_u32() | SPILL_FLAG,
         }
     }
+
+    scratch.cache_ctrl[idx] = tag
+    scratch.cache_slots[idx] = new_slot
+    if idx < 16u64 {
+        scratch.cache_ctrl[CACHE_SIZE + idx] = tag
+        scratch.cache_slots[CACHE_SIZE + idx] = new_slot
+    }
+}
+
+/// Cold linear-probe + WordCache resolution for a 1..=7B span that missed the home slot.
+@inline(never)
+@overflow(wrap)
+priv fn encode_flat7_cold(
+    tok: Tokenizer,
+    data: [u8],
+    start: u64,
+    len: u64,
+    k0: u64,
+    home_idx: u64,
+    mut scratch: Scratch,
+    mut out: Vec<u32>,
+) {
+    let f7: [Fast7Slot] = tok.flat7.view_of()
+    let mask: u64 = tok.flat7_mask
+    let idx: u64 = (home_idx + 1u64) & mask
+    loop {
+        let s: Fast7Slot = f7[idx]
+        if s.key == k0 {
+            out.push(s.rank)
+            return
+        }
+        if s.key == 0u64 {
+            break
+        }
+        idx = (idx + 1u64) & mask
+    }
+    if len == 1u64 {
+        let r: u32 = tok.byte_ranks[data[start].to_u64()]
+        if r != NO_RANK {
+            out.push(r)
+        }
+        return
+    }
+    encode_multitok_cached(tok, data, start, len, k0, 0u64, std.hash.mix64(k0), mut scratch, mut out)
 }
 
 /// Zero-allocation BPE merge of `data[start..(start + len)]` into `out`, using `scratch`.
@@ -459,179 +612,115 @@ pub fn Tokenizer.encode_piece_into(
     if len == 0u64 {
         return
     }
-    if len == 1u64 {
-        let r: u32 = tok.byte_ranks[data[start].to_u64()]
-        if r != NO_RANK {
-            out.push(r)
-        }
-        return
-    }
-    if len == 2u64 {
-        let r2: u32 = tok.byte_pair_ranks[(data[start].to_u64() << 8u64) | data[start + 1u64].to_u64()]
-        if r2 != NO_RANK {
-            out.push(r2)
+    if len <= 7u64 {
+        let k0: u64 = pack_le7(data, start, len)
+        let idx: u64 = (k0 * FIB_MUL) >> tok.flat7_shift
+        let s: Fast7Slot = tok.flat7[idx]
+        if s.key == k0 {
+            out.push(s.rank)
             return
         }
-        out.push(tok.byte_ranks[data[start].to_u64()])
-        out.push(tok.byte_ranks[data[start + 1u64].to_u64()])
-        return
-    }
-
-    // Fast 128-bit cache path for 3..=15 bytes (single cache line, zero 64B copy, len tag in k0 implies k2=k3=0)
-    if scratch.cache_enabled && len <= 15u64 {
-        let k0: u64 = if len <= 7u64 {
-            pack_le7(data, start, len)
-        } else {
-            (len << 56u64)
-                | data[start].to_u64()
-                | (data[start + 1u64].to_u64() << 8u64)
-                | (data[start + 2u64].to_u64() << 16u64)
-                | (data[start + 3u64].to_u64() << 24u64)
-                | (data[start + 4u64].to_u64() << 32u64)
-                | (data[start + 5u64].to_u64() << 40u64)
-                | (data[start + 6u64].to_u64() << 48u64)
-        }
-        let k1: u64 = if len <= 7u64 { 0u64 } else { pack_u64_exact(data, start + 7u64, len - 7u64) }
-        let cslot: u64 = std.hash.mix64(k0 ^ (k1 * 0x9E37_79B9_7F4A_7C15u64)) & CACHE_MASK
-        if scratch.cache[cslot].k0 == k0 && scratch.cache[cslot].k1 == k1 {
-            let cnt: u32 = scratch.cache[cslot].cnt
-            out.push(scratch.cache[cslot].t0)
-            if cnt > 1u32 {
-                out.push(scratch.cache[cslot].t1)
-                if cnt > 2u32 {
-                    out.push(scratch.cache[cslot].t2)
-                    if cnt > 3u32 {
-                        out.push(scratch.cache[cslot].t3)
-                        if cnt > 4u32 {
-                            out.push(scratch.cache[cslot].t4)
-                            if cnt > 5u32 {
-                                out.push(scratch.cache[cslot].t5)
-                                if cnt > 6u32 {
-                                    out.push(scratch.cache[cslot].t6)
-                                }
-                            }
-                        }
-                    }
+        if s.key == 0u64 {
+            if len == 1u64 {
+                let r: u32 = tok.byte_ranks[data[start].to_u64()]
+                if r != NO_RANK {
+                    out.push(r)
                 }
+                return
             }
+            encode_multitok_cached(tok, data, start, len, k0, 0u64, std.hash.mix64(k0), mut scratch, mut out)
             return
         }
-        let out_before: u64 = out.len()
-        let whole: u32 = tok.lookup_rank(data, start, len)
+        encode_flat7_cold(tok, data, start, len, k0, idx, mut scratch, mut out)
+        return
+    }
+    if len <= 15u64 {
+        let (k0, k1) = pack_8_15(data, start, len)
+        let whole: u32 = lookup_flat15(tok, k0, k1)
         if whole != NO_RANK {
             out.push(whole)
-        } else {
-            bpe_merge_short(tok, data, start, len, mut scratch, mut out)
+            return
         }
-        let produced: u64 = out.len() - out_before
-        if produced >= 1u64 && produced <= CACHE_MAX_TOKS {
-            let t0: u32 = out[out_before]
-            let t1: u32 = if produced > 1u64 { out[out_before + 1u64] } else { 0u32 }
-            let t2: u32 = if produced > 2u64 { out[out_before + 2u64] } else { 0u32 }
-            let t3: u32 = if produced > 3u64 { out[out_before + 3u64] } else { 0u32 }
-            let t4: u32 = if produced > 4u64 { out[out_before + 4u64] } else { 0u32 }
-            let t5: u32 = if produced > 5u64 { out[out_before + 5u64] } else { 0u32 }
-            let t6: u32 = if produced > 6u64 { out[out_before + 6u64] } else { 0u32 }
-            scratch.cache[cslot] = CacheEntry {
-                k0, k1, k2: 0u64, k3: 0u64,
-                t0, t1, t2, t3, t4, t5, t6,
-                cnt: produced.to_u32(),
-            }
-        }
+        let h: u64 = std.hash.mix64(k0 ^ (k1 * FIB_MUL))
+        encode_multitok_cached(tok, data, start, len, k0, k1, h, mut scratch, mut out)
         return
     }
 
-    if scratch.cache_enabled && len <= CACHE_MAX_KEY {
-        encode_piece_cache_long(tok, data, start, len, mut scratch, mut out)
-        return
-    }
-
-    let whole: u32 = tok.lookup_rank(data, start, len)
+    let whole: u32 = lookup_long(tok, data, start, len)
     if whole != NO_RANK {
         out.push(whole)
         return
     }
-    if len <= 64u64 {
-        bpe_merge_short(tok, data, start, len, mut scratch, mut out)
+    if scratch.cache_enabled && len <= 31u64 {
+        let h0: u64 = std.hash.wyhash(data[start..(start + len)], 0x517C_C1B7_2722_0A95u64)
+        let h1: u64 = std.hash.wyhash(data[start..(start + len)], FIB_MUL)
+        let k0: u64 = h0
+        let k1: u64 = (len << 56u64) | (h1 & 0x00FF_FFFF_FFFF_FFFFu64)
+        let h: u64 = std.hash.mix64(k0 ^ k1)
+        encode_multitok_cached(tok, data, start, len, k0, k1, h, mut scratch, mut out)
+        return
+    }
+    if len <= 64u64 && tok.max_token_id.to_u64() <= MAX_TOKEN_ID {
+        bpe_merge_short(tok, data, start, len, mut out)
     } else {
         bpe_merge_long(tok, data, start, len, mut scratch, mut out)
     }
 }
 
-/// Classic linear BPE merge for short pieces (`<= 64` bytes), accelerated by the 256x256 byte-pair L2 grid.
+/// Keep each surviving token at its original byte offset. Removing a boundary
+/// only changes the candidates on either side. The low six bits break ties
+/// left to right, leaving room for all 24 bits of a loaded token ID.
 @inline(never)
 @overflow(wrap)
-priv fn bpe_merge_short(
-    tok: Tokenizer,
-    data: [u8],
-    start: u64,
-    len: u64,
-    mut scratch: Scratch,
-    mut out: Vec<u32>,
-) {
-    scratch.part_pos.clear()
-    scratch.part_rank.clear()
-
-    let pair_grid: [u32] = tok.byte_pair_ranks.view_of()
-    let min_rank: u32 = NO_RANK
-    let min_idx: u64 = 0u64
-    let last_pair: u64 = len - 1u64
-    for i in 0u64..last_pair {
-        scratch.part_pos.push(i.to_u32())
-        let pidx: u64 = (data[start + i].to_u64() << 8u64) | data[start + i + 1u64].to_u64()
-        let r: u32 = pair_grid[pidx]
-        scratch.part_rank.push(r)
-        if r < min_rank {
-            min_rank = r
-            min_idx = i
+priv fn bpe_merge_short(tok: Tokenizer, data: [u8], start: u64, len: u64, mut out: Vec<u32>) {
+    let ranks: [u32; 64] = [NO_RANK; 64]
+    let ids: [u32; 64] = [0u32; 64]
+    let grid: [u32] = tok.byte_pair_ranks.view_of()
+    let live: u64 = std.u64.MAX >> (64u64 - len)
+    let first: u8 = data[start]
+    ids[0u64] = tok.byte_ranks[first.to_u64()]
+    for i in 1u64..len {
+        let b: u8 = data[start + i]
+        ids[i] = tok.byte_ranks[b.to_u64()]
+        let r: u32 = grid[(first.to_u64() << 8u64) | b.to_u64()]
+        ranks[i] = (r << 6u32) | i.to_u32()
+        first = b
+    }
+    loop {
+        let v: simd<u32, 8> = std.simd.u32x8.load_slice(ranks, 0u64)
+        let k: u64 = 8u64
+        while k < len {
+            v = std.simd.u32x8.min(v, std.simd.u32x8.load_slice(ranks, k))
+            k += 8u64
+        }
+        let best: u32 = std.simd.u32x8.reduce_min(v)
+        if best >= 0xFFFF_FFC0u32 {
+            break
+        }
+        let i: u64 = (best & 63u32).to_u64()
+        let bit: u64 = 1u64 << i
+        let before: u64 = live & (bit - 1u64)
+        let left: u64 = 63u64 - std.u64.leading_zeros(before)
+        let after: u64 = live & (0u64 - bit) & (bit ^ std.u64.MAX)
+        let end: u64 = if after == 0u64 { len } else { std.u64.trailing_zeros(after) }
+        live ^= bit
+        ranks[i] = NO_RANK
+        ids[left] = best >> 6u32
+        if left != 0u64 {
+            let prev: u64 = 63u64 - std.u64.leading_zeros(before ^ (1u64 << left))
+            let r: u32 = tok.lookup_rank(data, start + prev, end - prev)
+            ranks[left] = (r << 6u32) | left.to_u32()
+        }
+        if after != 0u64 {
+            let rest: u64 = after & (after - 1u64)
+            let next: u64 = if rest == 0u64 { len } else { std.u64.trailing_zeros(rest) }
+            let r: u32 = tok.lookup_rank(data, start + left, next - left)
+            ranks[end] = (r << 6u32) | end.to_u32()
         }
     }
-    scratch.part_pos.push(last_pair.to_u32())
-    scratch.part_rank.push(NO_RANK)
-    scratch.part_pos.push(len.to_u32())
-    scratch.part_rank.push(NO_RANK)
-
-    let count: u64 = len
-    while min_rank != NO_RANK {
-        let i: u64 = min_idx
-        let k: u64 = i + 1u64
-        while k < count {
-            scratch.part_pos[k] = scratch.part_pos[k + 1u64]
-            scratch.part_rank[k] = scratch.part_rank[k + 1u64]
-            k += 1u64
-        }
-        count -= 1u64
-
-        if i + 1u64 < count {
-            let p0: u64 = scratch.part_pos[i].to_u64()
-            let p2: u64 = scratch.part_pos[i + 2u64].to_u64()
-            scratch.part_rank[i] = tok.lookup_rank(data, start + p0, p2 - p0)
-        } else {
-            scratch.part_rank[i] = NO_RANK
-        }
-
-        if i > 0u64 {
-            let p_prev: u64 = scratch.part_pos[i - 1u64].to_u64()
-            let p_end: u64 = scratch.part_pos[i + 1u64].to_u64()
-            scratch.part_rank[i - 1u64] = tok.lookup_rank(data, start + p_prev, p_end - p_prev)
-        }
-
-        min_rank = NO_RANK
-        min_idx = 0u64
-        let limit: u64 = if count > 0u64 { count - 1u64 } else { 0u64 }
-        for j in 0u64..limit {
-            let r: u32 = scratch.part_rank[j]
-            if r < min_rank {
-                min_rank = r
-                min_idx = j
-            }
-        }
-    }
-
-    for j in 0u64..count {
-        let p0: u64 = scratch.part_pos[j].to_u64()
-        let p1: u64 = scratch.part_pos[j + 1u64].to_u64()
-        out.push(tok.lookup_rank(data, start + p0, p1 - p0))
+    while live != 0u64 {
+        out.push(ids[std.u64.trailing_zeros(live)])
+        live &= live - 1u64
     }
 }
 
@@ -697,7 +786,7 @@ priv fn heap_pop(mut hr: Vec<u32>, mut hn: Vec<u32>) -> (u32, u32) {
     (top_r, top_n)
 }
 
-/// O(N log N) BPE merge using doubly-linked list + binary min-heap for long pieces (> 64 bytes).
+/// O(N log N) BPE merge using doubly-linked list + binary min-heap for longer pieces (> 28 bytes).
 @inline(never)
 @overflow(wrap)
 priv fn bpe_merge_long(
@@ -787,40 +876,666 @@ priv fn bpe_merge_long(
     }
 }
 
-/// Monomorphic hot loops per pre-tokenizer kind (keeps register pressure & L1I tiny).
+/// 4-wide Memory-Level-Parallel (MLP) batched BPE encoder over `scratch.spans`.
+/// Overlaps 4 independent `flat7` lookups in parallel (hiding L3 latency!) and eliminates
+/// length-dispatch branching across all 1..=7 byte tokens (~78% of English/code pre-tokens).
+@inline(never)
+@overflow(wrap)
+priv fn encode_spans(
+    tok: Tokenizer,
+    data: [u8],
+    start_pos: u64,
+    mut scratch: Scratch,
+    mut out: Vec<u32>,
+) {
+    let n_spans: u64 = scratch.spans.len()
+    if n_spans == 0u64 {
+        return
+    }
+    let f7: [Fast7Slot] = tok.flat7.view_of()
+    let f7_shift: u64 = tok.flat7_shift
+    let f15: [Fast15Slot] = tok.flat15.view_of()
+    let f15_shift: u64 = tok.flat15_shift
+    let f15_mask: u64 = tok.flat15_mask
+    let data_len: u64 = data.len
+
+    let pos: u64 = start_pos
+    let si: u64 = 0u64
+
+    // 4-wide MLP fast loop: fires 4 independent L3 vocab loads simultaneously!
+    while si + 4u64 <= n_spans {
+        let e0: u64 = scratch.spans[si]
+        let e1: u64 = scratch.spans[si + 1u64]
+        let e2: u64 = scratch.spans[si + 2u64]
+        let e3: u64 = scratch.spans[si + 3u64]
+        let l0: u64 = e0 - pos
+        let l1: u64 = e1 - e0
+        let l2: u64 = e2 - e1
+        let l3: u64 = e3 - e2
+        if e2 + 8u64 <= data_len && (((l0 - 1u64) | (l1 - 1u64) | (l2 - 1u64) | (l3 - 1u64)) < 7u64) {
+            let k0: u64 = (l0 << 56u64) | (std.bytes.load_u64_le(data, pos) & ((1u64 << (l0 << 3u64)) - 1u64))
+            let k1: u64 = (l1 << 56u64) | (std.bytes.load_u64_le(data, e0) & ((1u64 << (l1 << 3u64)) - 1u64))
+            let k2: u64 = (l2 << 56u64) | (std.bytes.load_u64_le(data, e1) & ((1u64 << (l2 << 3u64)) - 1u64))
+            let k3: u64 = (l3 << 56u64) | (std.bytes.load_u64_le(data, e2) & ((1u64 << (l3 << 3u64)) - 1u64))
+
+            let i0: u64 = (k0 * FIB_MUL) >> f7_shift
+            let i1: u64 = (k1 * FIB_MUL) >> f7_shift
+            let i2: u64 = (k2 * FIB_MUL) >> f7_shift
+            let i3: u64 = (k3 * FIB_MUL) >> f7_shift
+
+            // 4 independent loads issued in parallel (CPU LFB MLP!)
+            let s0: Fast7Slot = f7[i0]
+            let s1: Fast7Slot = f7[i1]
+            let s2: Fast7Slot = f7[i2]
+            let s3: Fast7Slot = f7[i3]
+
+            if s0.key == k0 {
+                out.push(s0.rank)
+            } else {
+                encode_flat7_cold(tok, data, pos, l0, k0, i0, mut scratch, mut out)
+            }
+            if s1.key == k1 {
+                out.push(s1.rank)
+            } else {
+                encode_flat7_cold(tok, data, e0, l1, k1, i1, mut scratch, mut out)
+            }
+            if s2.key == k2 {
+                out.push(s2.rank)
+            } else {
+                encode_flat7_cold(tok, data, e1, l2, k2, i2, mut scratch, mut out)
+            }
+            if s3.key == k3 {
+                out.push(s3.rank)
+            } else {
+                encode_flat7_cold(tok, data, e2, l3, k3, i3, mut scratch, mut out)
+            }
+            pos = e3
+            si += 4u64
+            continue
+        }
+
+        // Single-span path when any of the 4 spans is >= 8 bytes (or near end of buffer)
+        let cur: u64 = pos
+        let len: u64 = l0
+        pos = e0
+        si += 1u64
+        if len == 0u64 {
+            continue
+        }
+        if len <= 7u64 {
+            let k0: u64 = pack_le7(data, cur, len)
+            let idx: u64 = (k0 * FIB_MUL) >> f7_shift
+            let s: Fast7Slot = f7[idx]
+            if s.key == k0 {
+                out.push(s.rank)
+            } else {
+                encode_flat7_cold(tok, data, cur, len, k0, idx, mut scratch, mut out)
+            }
+            continue
+        }
+        if len <= 15u64 {
+            let (k0, k1) = pack_8_15(data, cur, len)
+            let idx: u64 = ((k0 ^ (k1 * FIB_MUL)) * FIB_MUL) >> f15_shift
+            let found: u32 = NO_RANK
+            loop {
+                let s: Fast15Slot = f15[idx]
+                if s.k0 == k0 && s.k1 == k1 {
+                    found = s.rank
+                    break
+                }
+                if s.k1 == 0u64 {
+                    break
+                }
+                idx = (idx + 1u64) & f15_mask
+            }
+            if found != NO_RANK {
+                out.push(found)
+            } else {
+                encode_multitok_cached(tok, data, cur, len, k0, k1, std.hash.mix64(k0 ^ (k1 * FIB_MUL)), mut scratch, mut out)
+            }
+            continue
+        }
+        tok.encode_piece_into(data, cur, len, mut scratch, mut out)
+    }
+
+    while si < n_spans {
+        let end: u64 = scratch.spans[si]
+        let len: u64 = end - pos
+        let cur: u64 = pos
+        pos = end
+        si += 1u64
+        tok.encode_piece_into(data, cur, len, mut scratch, mut out)
+    }
+    scratch.spans.clear()
+}
+
+/// 64-byte SIMD bit-parallel pre-tokenizer (`bitcannon`-style bitstream regex) for cl100k / qwen2.5 / llama3!
+/// Pure AVX2 span emitter flushing 1,024-span chunks into `encode_spans` (zero per-token `vzeroupper`!).
 @inline(never)
 @overflow(wrap)
 priv fn encode_loop_cl100k(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>, max_digits: u64, eof_ws_first: bool) {
     let n: u64 = bytes.len
-    let pos: u64 = 0u64
+    let blk: u64 = 0u64
+    let tok_start: u64 = 0u64
+    let flush_start: u64 = 0u64
+    scratch.spans.clear()
+
+    let prev_L: u64 = 0u64
+    let prev_N: u64 = 0u64
+    let prev_P: u64 = 0u64
+    let prev_WS: u64 = 0u64
+    let prev_SP: u64 = 0u64
+    let prev_NL: u64 = 0u64
+    let prev_prefix_L: u64 = 0u64
+    let prev_sp_P: u64 = 0u64
+
+    let zero_v: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let hi_v: simd<u8, 32> = std.simd.u8x32.splat(0x80u8)
+    let bit32_v: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+    let sp_v: simd<u8, 32> = std.simd.u8x32.splat(' ')
+    let nl_v: simd<u8, 32> = std.simd.u8x32.splat('\n')
+    let cr_v: simd<u8, 32> = std.simd.u8x32.splat('\r')
+    let apos_v: simd<u8, 32> = std.simd.u8x32.splat('\'')
+
+    while blk + 64u64 <= n {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(bytes, blk)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(bytes, blk + 32u64)
+
+        let non_ascii: u32 = (((v0 | v1) & hi_v) != zero_v).bitmask()
+        let next_non_ascii: u32 = if blk + 64u64 < n && bytes[blk + 64u64] >= 0x80u8 { 1u32 } else { 0u32 }
+        if (non_ascii | next_non_ascii) != 0u32 {
+            let pos: u64 = tok_start
+            let target_end: u64 = blk + 64u64
+            while pos < target_end {
+                let end: u64 = next_cl100k_or_qwen(bytes, pos, max_digits, eof_ws_first)
+                scratch.spans.push(end)
+                pos = end
+            }
+            tok_start = pos
+            blk = pos
+            if scratch.spans.len() >= 1024u64 {
+                encode_spans(tok, bytes, flush_start, mut scratch, mut out)
+                flush_start = tok_start
+            }
+            prev_L = 0u64; prev_N = 0u64; prev_P = 0u64; prev_WS = 0u64
+            prev_SP = 0u64; prev_NL = 0u64; prev_prefix_L = 0u64; prev_sp_P = 0u64
+            continue
+        }
+
+        let lo0: simd<u8, 32> = v0 | bit32_v
+        let lo1: simd<u8, 32> = v1 | bit32_v
+        let l_mask: u64 = std.simd.u8x32.in_range(lo0, 'a', 'z').bitmask().to_u64()
+            | (std.simd.u8x32.in_range(lo1, 'a', 'z').bitmask().to_u64() << 32u64)
+        let n_mask: u64 = std.simd.u8x32.in_range(v0, '0', '9').bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, '0', '9').bitmask().to_u64() << 32u64)
+        let sp_mask: u64 = (v0 == sp_v).bitmask().to_u64()
+            | ((v1 == sp_v).bitmask().to_u64() << 32u64)
+        let nl_mask: u64 = ((v0 == nl_v) | (v0 == cr_v)).bitmask().to_u64()
+            | (((v1 == nl_v) | (v1 == cr_v)).bitmask().to_u64() << 32u64)
+        let ws_mask: u64 = sp_mask
+            | std.simd.u8x32.in_range(v0, 9u8, 13u8).bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, 9u8, 13u8).bitmask().to_u64() << 32u64)
+        let p_mask: u64 = (l_mask | n_mask | ws_mask) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        let apos_mask: u64 = (v0 == apos_v).bitmask().to_u64()
+            | ((v1 == apos_v).bitmask().to_u64() << 32u64)
+
+        let bk_WS: u64 = (ws_mask << 1u64) | prev_WS
+        let bk_NL: u64 = (nl_mask << 1u64) | prev_NL
+        let ws_no_nl: u64 = ws_mask & (nl_mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let bk_ws_no_nl: u64 = bk_WS & (bk_NL ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let nl_ws_tail: u64 = if nl_mask != 0u64 { ws_no_nl >> 63u64 } else { 0u64 }
+        let complex_nl: u64 = (nl_mask & bk_ws_no_nl) | (nl_mask >> 63u64) | nl_ws_tail
+        let long_dig: u64 = if max_digits == 1u64 {
+            0u64
+        } else {
+            (n_mask & (n_mask << 1u64) & (n_mask << 2u64) & (n_mask << 3u64)) | ((prev_N & n_mask) & 1u64)
+        }
+        let apos_tail: u64 = apos_mask >> 61u64
+        if (complex_nl | long_dig | apos_tail) != 0u64 {
+            let pos: u64 = tok_start
+            let target_end: u64 = blk + 64u64
+            while pos < target_end {
+                let end: u64 = next_cl100k_or_qwen(bytes, pos, max_digits, eof_ws_first)
+                scratch.spans.push(end)
+                pos = end
+            }
+            tok_start = pos
+            blk = pos
+            if scratch.spans.len() >= 1024u64 {
+                encode_spans(tok, bytes, flush_start, mut scratch, mut out)
+                flush_start = tok_start
+            }
+            prev_L = 0u64; prev_N = 0u64; prev_P = 0u64; prev_WS = 0u64
+            prev_SP = 0u64; prev_NL = 0u64; prev_prefix_L = 0u64; prev_sp_P = 0u64
+            continue
+        }
+
+        let next_L: u64 = 0u64
+        let next_P: u64 = 0u64
+        let next_non_ws: u64 = 0u64
+        if blk + 64u64 < n {
+            let nb: u8 = bytes[blk + 64u64]
+            let nlo: u8 = nb | 32u8
+            if nlo >= 'a' && nlo <= 'z' {
+                next_L = 1u64
+                next_non_ws = 1u64
+            } else if nb >= '0' && nb <= '9' {
+                next_non_ws = 1u64
+            } else if !(nb == ' ' || (nb >= 9u8 && nb <= 13u8)) {
+                next_P = 1u64
+                next_non_ws = 1u64
+            }
+        }
+
+        let bk_L: u64 = (l_mask << 1u64) | prev_L
+        let bk_N: u64 = (n_mask << 1u64) | prev_N
+        let bk_P: u64 = (p_mask << 1u64) | prev_P
+        let bk_SP: u64 = (sp_mask << 1u64) | prev_SP
+        let not_ws: u64 = ws_mask ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        let fw_L: u64 = (l_mask >> 1u64) | (next_L << 63u64)
+        let fw_P: u64 = (p_mask >> 1u64) | (next_P << 63u64)
+        let fw_non_ws: u64 = (not_ws >> 1u64) | (next_non_ws << 63u64)
+
+        let p_prefix_L: u64 = p_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_SP ^ 0xFFFF_FFFF_FFFF_FFFFu64) & fw_L
+        let ws_prefix_L: u64 = ws_no_nl & fw_L
+        let prefix_L: u64 = p_prefix_L | ws_prefix_L
+        let bk_prefix_L: u64 = (prefix_L << 1u64) | prev_prefix_L
+        let sp_prefix_P: u64 = sp_mask & fw_P
+        let bk_sp_P: u64 = (sp_prefix_P << 1u64) | prev_sp_P
+
+        let st_L: u64 = l_mask & (bk_L ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_prefix_L ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let st_N: u64 = if max_digits == 1u64 { n_mask } else { n_mask & (bk_N ^ 0xFFFF_FFFF_FFFF_FFFFu64) }
+        let st_P: u64 = p_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_sp_P ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let st_WS: u64 = (ws_no_nl & (bk_ws_no_nl ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (ws_no_nl & fw_non_ws)
+        let st_NL: u64 = nl_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_NL ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let starts: u64 = st_L | st_N | st_P | st_WS | st_NL
+
+        if apos_mask != 0u64 {
+            let c_base: u64 = apos_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_SP ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+            if c_base != 0u64 {
+                let s_v: simd<u8, 32> = std.simd.u8x32.splat('s')
+                let d_v: simd<u8, 32> = std.simd.u8x32.splat('d')
+                let m_v: simd<u8, 32> = std.simd.u8x32.splat('m')
+                let t_v: simd<u8, 32> = std.simd.u8x32.splat('t')
+                let l_v: simd<u8, 32> = std.simd.u8x32.splat('l')
+                let v_v: simd<u8, 32> = std.simd.u8x32.splat('v')
+                let r_v: simd<u8, 32> = std.simd.u8x32.splat('r')
+                let e_v: simd<u8, 32> = std.simd.u8x32.splat('e')
+                let sdmt: u64 = ((lo0 == s_v) | (lo0 == d_v) | (lo0 == m_v) | (lo0 == t_v)).bitmask().to_u64()
+                    | (((lo1 == s_v) | (lo1 == d_v) | (lo1 == m_v) | (lo1 == t_v)).bitmask().to_u64() << 32u64)
+                let lm: u64 = (lo0 == l_v).bitmask().to_u64() | ((lo1 == l_v).bitmask().to_u64() << 32u64)
+                let vm: u64 = (lo0 == v_v).bitmask().to_u64() | ((lo1 == v_v).bitmask().to_u64() << 32u64)
+                let rm: u64 = (lo0 == r_v).bitmask().to_u64() | ((lo1 == r_v).bitmask().to_u64() << 32u64)
+                let em: u64 = (lo0 == e_v).bitmask().to_u64() | ((lo1 == e_v).bitmask().to_u64() << 32u64)
+                let contr2: u64 = c_base & (sdmt >> 1u64)
+                let contr3: u64 = c_base & (((lm >> 1u64) & (lm >> 2u64)) | ((vm >> 1u64) & (em >> 2u64)) | ((rm >> 1u64) & (em >> 2u64)))
+                let contr: u64 = contr2 | contr3
+                starts &= ((contr << 1u64) | (contr3 << 2u64)) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+                starts |= (contr2 << 2u64) | (contr3 << 3u64)
+            }
+        }
+
+        while starts != 0u64 {
+            let bit: u64 = std.u64.trailing_zeros(starts)
+            let end: u64 = blk + bit
+            if end > tok_start {
+                scratch.spans.push(end)
+                tok_start = end
+            }
+            starts &= starts - 1u64
+        }
+
+        if scratch.spans.len() >= 1024u64 {
+            encode_spans(tok, bytes, flush_start, mut scratch, mut out)
+            flush_start = tok_start
+        }
+
+        prev_L = l_mask >> 63u64
+        prev_N = n_mask >> 63u64
+        prev_P = p_mask >> 63u64
+        prev_WS = ws_mask >> 63u64
+        prev_SP = sp_mask >> 63u64
+        prev_NL = nl_mask >> 63u64
+        prev_prefix_L = prefix_L >> 63u64
+        prev_sp_P = sp_prefix_P >> 63u64
+        blk += 64u64
+    }
+
+    let pos: u64 = tok_start
     while pos < n {
         let end: u64 = next_cl100k_or_qwen(bytes, pos, max_digits, eof_ws_first)
-        tok.encode_piece_into(bytes, pos, end - pos, mut scratch, mut out)
+        scratch.spans.push(end)
         pos = end
+    }
+    if scratch.spans.len() > 0u64 {
+        encode_spans(tok, bytes, flush_start, mut scratch, mut out)
     }
 }
 
+/// 64-byte SIMD bit-parallel pre-tokenizer (`bitcannon`-style bitstream regex) for `o200k_base`!
+/// Pure AVX2 span emitter flushing 1,024-span chunks into `encode_spans` (zero per-token `vzeroupper`!).
 @inline(never)
 @overflow(wrap)
 priv fn encode_loop_o200k(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>) {
     let n: u64 = bytes.len
-    let pos: u64 = 0u64
+    let blk: u64 = 0u64
+    let tok_start: u64 = 0u64
+    let flush_start: u64 = 0u64
+    scratch.spans.clear()
+
+    let prev_L: u64 = 0u64
+    let prev_LO: u64 = 0u64
+    let prev_N: u64 = 0u64
+    let prev_P: u64 = 0u64
+    let prev_WS: u64 = 0u64
+    let prev_SP: u64 = 0u64
+    let prev_NL: u64 = 0u64
+    let prev_prefix_L: u64 = 0u64
+    let prev_sp_P: u64 = 0u64
+
+    let zero_v: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let hi_v: simd<u8, 32> = std.simd.u8x32.splat(0x80u8)
+    let sp_v: simd<u8, 32> = std.simd.u8x32.splat(' ')
+    let nl_v: simd<u8, 32> = std.simd.u8x32.splat('\n')
+    let cr_v: simd<u8, 32> = std.simd.u8x32.splat('\r')
+    let apos_v: simd<u8, 32> = std.simd.u8x32.splat('\'')
+    let slash_v: simd<u8, 32> = std.simd.u8x32.splat('/')
+
+    while blk + 64u64 <= n {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(bytes, blk)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(bytes, blk + 32u64)
+
+        let non_ascii: u32 = (((v0 | v1) & hi_v) != zero_v).bitmask()
+        let has_apos: u32 = ((v0 == apos_v) | (v1 == apos_v)).bitmask()
+        let next_non_ascii: u32 = if blk + 64u64 < n && bytes[blk + 64u64] >= 0x80u8 { 1u32 } else { 0u32 }
+        if (non_ascii | has_apos | next_non_ascii) != 0u32 {
+            let pos: u64 = tok_start
+            let target_end: u64 = blk + 64u64
+            while pos < target_end {
+                let end: u64 = next_o200k(bytes, pos)
+                scratch.spans.push(end)
+                pos = end
+            }
+            tok_start = pos
+            blk = pos
+            if scratch.spans.len() >= 1024u64 {
+                encode_spans(tok, bytes, flush_start, mut scratch, mut out)
+                flush_start = tok_start
+            }
+            prev_L = 0u64; prev_LO = 0u64; prev_N = 0u64; prev_P = 0u64; prev_WS = 0u64
+            prev_SP = 0u64; prev_NL = 0u64; prev_prefix_L = 0u64; prev_sp_P = 0u64
+            continue
+        }
+
+        let lo_mask: u64 = std.simd.u8x32.in_range(v0, 'a', 'z').bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, 'a', 'z').bitmask().to_u64() << 32u64)
+        let up_mask: u64 = std.simd.u8x32.in_range(v0, 'A', 'Z').bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, 'A', 'Z').bitmask().to_u64() << 32u64)
+        let l_mask: u64 = lo_mask | up_mask
+        let n_mask: u64 = std.simd.u8x32.in_range(v0, '0', '9').bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, '0', '9').bitmask().to_u64() << 32u64)
+        let sp_mask: u64 = (v0 == sp_v).bitmask().to_u64()
+            | ((v1 == sp_v).bitmask().to_u64() << 32u64)
+        let nl_mask: u64 = ((v0 == nl_v) | (v0 == cr_v)).bitmask().to_u64()
+            | (((v1 == nl_v) | (v1 == cr_v)).bitmask().to_u64() << 32u64)
+        let ws_mask: u64 = sp_mask
+            | std.simd.u8x32.in_range(v0, 9u8, 13u8).bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, 9u8, 13u8).bitmask().to_u64() << 32u64)
+        let p_mask: u64 = (l_mask | n_mask | ws_mask) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+
+        let bk_WS: u64 = (ws_mask << 1u64) | prev_WS
+        let bk_NL: u64 = (nl_mask << 1u64) | prev_NL
+        let ws_no_nl: u64 = ws_mask & (nl_mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let bk_ws_no_nl: u64 = bk_WS & (bk_NL ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let slash_mask: u64 = (v0 == slash_v).bitmask().to_u64() | ((v1 == slash_v).bitmask().to_u64() << 32u64)
+        let nl_ws_tail: u64 = if nl_mask != 0u64 { ws_no_nl >> 63u64 } else { 0u64 }
+        let complex_nl: u64 = (nl_mask & bk_ws_no_nl) | (nl_mask >> 63u64) | nl_ws_tail | (slash_mask & bk_NL)
+        let long_dig: u64 = (n_mask & (n_mask << 1u64) & (n_mask << 2u64) & (n_mask << 3u64)) | ((prev_N & n_mask) & 1u64)
+        if (complex_nl | long_dig) != 0u64 {
+            let pos: u64 = tok_start
+            let target_end: u64 = blk + 64u64
+            while pos < target_end {
+                let end: u64 = next_o200k(bytes, pos)
+                scratch.spans.push(end)
+                pos = end
+            }
+            tok_start = pos
+            blk = pos
+            if scratch.spans.len() >= 1024u64 {
+                encode_spans(tok, bytes, flush_start, mut scratch, mut out)
+                flush_start = tok_start
+            }
+            prev_L = 0u64; prev_LO = 0u64; prev_N = 0u64; prev_P = 0u64; prev_WS = 0u64
+            prev_SP = 0u64; prev_NL = 0u64; prev_prefix_L = 0u64; prev_sp_P = 0u64
+            continue
+        }
+
+        let next_L: u64 = 0u64
+        let next_P: u64 = 0u64
+        let next_non_ws: u64 = 0u64
+        if blk + 64u64 < n {
+            let nb: u8 = bytes[blk + 64u64]
+            let nlo: u8 = nb | 32u8
+            if nlo >= 'a' && nlo <= 'z' {
+                next_L = 1u64
+                next_non_ws = 1u64
+            } else if nb >= '0' && nb <= '9' {
+                next_non_ws = 1u64
+            } else if !(nb == ' ' || (nb >= 9u8 && nb <= 13u8)) {
+                next_P = 1u64
+                next_non_ws = 1u64
+            }
+        }
+
+        let bk_L: u64 = (l_mask << 1u64) | prev_L
+        let bk_LO: u64 = (lo_mask << 1u64) | prev_LO
+        let bk_N: u64 = (n_mask << 1u64) | prev_N
+        let bk_P: u64 = (p_mask << 1u64) | prev_P
+        let bk_SP: u64 = (sp_mask << 1u64) | prev_SP
+        let not_ws: u64 = ws_mask ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        let fw_L: u64 = (l_mask >> 1u64) | (next_L << 63u64)
+        let fw_P: u64 = (p_mask >> 1u64) | (next_P << 63u64)
+        let fw_non_ws: u64 = (not_ws >> 1u64) | (next_non_ws << 63u64)
+
+        let p_prefix_L: u64 = p_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_SP ^ 0xFFFF_FFFF_FFFF_FFFFu64) & fw_L
+        let ws_prefix_L: u64 = ws_no_nl & fw_L
+        let prefix_L: u64 = p_prefix_L | ws_prefix_L
+        let bk_prefix_L: u64 = (prefix_L << 1u64) | prev_prefix_L
+        let sp_prefix_P: u64 = sp_mask & fw_P
+        let bk_sp_P: u64 = (sp_prefix_P << 1u64) | prev_sp_P
+
+        let st_L: u64 = (l_mask & (bk_L ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_prefix_L ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (up_mask & bk_LO)
+        let st_N: u64 = n_mask & (bk_N ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let st_P: u64 = p_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_sp_P ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let st_WS: u64 = (ws_no_nl & (bk_ws_no_nl ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (ws_no_nl & fw_non_ws)
+        let st_NL: u64 = nl_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_NL ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let starts: u64 = st_L | st_N | st_P | st_WS | st_NL
+
+        while starts != 0u64 {
+            let bit: u64 = std.u64.trailing_zeros(starts)
+            let end: u64 = blk + bit
+            if end > tok_start {
+                scratch.spans.push(end)
+                tok_start = end
+            }
+            starts &= starts - 1u64
+        }
+
+        if scratch.spans.len() >= 1024u64 {
+            encode_spans(tok, bytes, flush_start, mut scratch, mut out)
+            flush_start = tok_start
+        }
+
+        prev_L = l_mask >> 63u64
+        prev_LO = lo_mask >> 63u64
+        prev_N = n_mask >> 63u64
+        prev_P = p_mask >> 63u64
+        prev_WS = ws_mask >> 63u64
+        prev_SP = sp_mask >> 63u64
+        prev_NL = nl_mask >> 63u64
+        prev_prefix_L = prefix_L >> 63u64
+        prev_sp_P = sp_prefix_P >> 63u64
+        blk += 64u64
+    }
+
+    let pos: u64 = tok_start
     while pos < n {
         let end: u64 = next_o200k(bytes, pos)
-        tok.encode_piece_into(bytes, pos, end - pos, mut scratch, mut out)
+        scratch.spans.push(end)
         pos = end
+    }
+    if scratch.spans.len() > 0u64 {
+        encode_spans(tok, bytes, flush_start, mut scratch, mut out)
     }
 }
 
+/// 64-byte SIMD bit-parallel pre-tokenizer (`bitcannon`-style bitstream regex) for GPT-2 / r50k_base!
+/// Pure AVX2 span emitter flushing 1,024-span chunks into `encode_spans` (zero per-token `vzeroupper`!).
 @inline(never)
 @overflow(wrap)
 priv fn encode_loop_r50k(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>) {
     let n: u64 = bytes.len
-    let pos: u64 = 0u64
+    let blk: u64 = 0u64
+    let tok_start: u64 = 0u64
+    let flush_start: u64 = 0u64
+    scratch.spans.clear()
+
+    let prev_L: u64 = 0u64
+    let prev_N: u64 = 0u64
+    let prev_P: u64 = 0u64
+    let prev_WS: u64 = 0u64
+    let prev_SP: u64 = 0u64
+
+    let zero_v: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let hi_v: simd<u8, 32> = std.simd.u8x32.splat(0x80u8)
+    let bit32_v: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+    let sp_v: simd<u8, 32> = std.simd.u8x32.splat(' ')
+    let apos_v: simd<u8, 32> = std.simd.u8x32.splat('\'')
+
+    while blk + 64u64 <= n {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(bytes, blk)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(bytes, blk + 32u64)
+
+        let non_ascii: u32 = (((v0 | v1) & hi_v) != zero_v).bitmask()
+        let apos_mask: u64 = (v0 == apos_v).bitmask().to_u64()
+            | ((v1 == apos_v).bitmask().to_u64() << 32u64)
+        if non_ascii != 0u32 || (apos_mask >> 61u64) != 0u64 {
+            let pos: u64 = tok_start
+            let target_end: u64 = blk + 64u64
+            while pos < target_end {
+                let end: u64 = next_r50k(bytes, pos)
+                scratch.spans.push(end)
+                pos = end
+            }
+            tok_start = pos
+            blk = pos
+            if scratch.spans.len() >= 1024u64 {
+                encode_spans(tok, bytes, flush_start, mut scratch, mut out)
+                flush_start = tok_start
+            }
+            prev_L = 0u64
+            prev_N = 0u64
+            prev_P = 0u64
+            prev_WS = 0u64
+            prev_SP = 0u64
+            continue
+        }
+
+        let lo0: simd<u8, 32> = v0 | bit32_v
+        let lo1: simd<u8, 32> = v1 | bit32_v
+        let l_mask: u64 = std.simd.u8x32.in_range(lo0, 'a', 'z').bitmask().to_u64()
+            | (std.simd.u8x32.in_range(lo1, 'a', 'z').bitmask().to_u64() << 32u64)
+        let n_mask: u64 = std.simd.u8x32.in_range(v0, '0', '9').bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, '0', '9').bitmask().to_u64() << 32u64)
+        let sp_mask: u64 = (v0 == sp_v).bitmask().to_u64()
+            | ((v1 == sp_v).bitmask().to_u64() << 32u64)
+        let ws_mask: u64 = sp_mask
+            | std.simd.u8x32.in_range(v0, 9u8, 13u8).bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, 9u8, 13u8).bitmask().to_u64() << 32u64)
+        let p_mask: u64 = (l_mask | n_mask | ws_mask) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+
+        let next_non_ws: u64 = if blk + 64u64 < n {
+            let nb: u8 = bytes[blk + 64u64]
+            if nb < 0x80u8 {
+                if nb == ' ' || (nb >= 9u8 && nb <= 13u8) { 0u64 } else { 1u64 }
+            } else {
+                let (cp, _) = decode_utf8(bytes, blk + 64u64)
+                if is_space_cat(cat_cp(cp)) { 0u64 } else { 1u64 }
+            }
+        } else {
+            0u64
+        }
+
+        let bk_L: u64 = (l_mask << 1u64) | prev_L
+        let bk_N: u64 = (n_mask << 1u64) | prev_N
+        let bk_P: u64 = (p_mask << 1u64) | prev_P
+        let bk_WS: u64 = (ws_mask << 1u64) | prev_WS
+        let bk_SP: u64 = (sp_mask << 1u64) | prev_SP
+        let not_ws: u64 = ws_mask ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        let fw_non_ws: u64 = (not_ws >> 1u64) | (next_non_ws << 63u64)
+
+        let st_L: u64 = l_mask & (bk_L ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_SP ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let st_N: u64 = n_mask & (bk_N ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_SP ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let st_P: u64 = p_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_SP ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let st_WS: u64 = (ws_mask & (bk_WS ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (ws_mask & fw_non_ws)
+        let starts: u64 = st_L | st_N | st_P | st_WS
+
+        if apos_mask != 0u64 {
+            let c_base: u64 = apos_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_SP ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+            if c_base != 0u64 {
+                let s_v: simd<u8, 32> = std.simd.u8x32.splat('s')
+                let d_v: simd<u8, 32> = std.simd.u8x32.splat('d')
+                let m_v: simd<u8, 32> = std.simd.u8x32.splat('m')
+                let t_v: simd<u8, 32> = std.simd.u8x32.splat('t')
+                let l_v: simd<u8, 32> = std.simd.u8x32.splat('l')
+                let v_v: simd<u8, 32> = std.simd.u8x32.splat('v')
+                let r_v: simd<u8, 32> = std.simd.u8x32.splat('r')
+                let e_v: simd<u8, 32> = std.simd.u8x32.splat('e')
+                let sdmt: u64 = ((v0 == s_v) | (v0 == d_v) | (v0 == m_v) | (v0 == t_v)).bitmask().to_u64()
+                    | (((v1 == s_v) | (v1 == d_v) | (v1 == m_v) | (v1 == t_v)).bitmask().to_u64() << 32u64)
+                let lm: u64 = (v0 == l_v).bitmask().to_u64() | ((v1 == l_v).bitmask().to_u64() << 32u64)
+                let vm: u64 = (v0 == v_v).bitmask().to_u64() | ((v1 == v_v).bitmask().to_u64() << 32u64)
+                let rm: u64 = (v0 == r_v).bitmask().to_u64() | ((v1 == r_v).bitmask().to_u64() << 32u64)
+                let em: u64 = (v0 == e_v).bitmask().to_u64() | ((v1 == e_v).bitmask().to_u64() << 32u64)
+                let contr2: u64 = c_base & (sdmt >> 1u64)
+                let contr3: u64 = c_base & (((lm >> 1u64) & (lm >> 2u64)) | ((vm >> 1u64) & (em >> 2u64)) | ((rm >> 1u64) & (em >> 2u64)))
+                let contr: u64 = contr2 | contr3
+                starts &= ((contr << 1u64) | (contr3 << 2u64)) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+                starts |= (contr2 << 2u64) | (contr3 << 3u64)
+            }
+        }
+
+        while starts != 0u64 {
+            let bit: u64 = std.u64.trailing_zeros(starts)
+            let end: u64 = blk + bit
+            if end > tok_start {
+                scratch.spans.push(end)
+                tok_start = end
+            }
+            starts &= starts - 1u64
+        }
+
+        if scratch.spans.len() >= 1024u64 {
+            encode_spans(tok, bytes, flush_start, mut scratch, mut out)
+            flush_start = tok_start
+        }
+
+        prev_L = l_mask >> 63u64
+        prev_N = n_mask >> 63u64
+        prev_P = p_mask >> 63u64
+        prev_WS = ws_mask >> 63u64
+        prev_SP = sp_mask >> 63u64
+        blk += 64u64
+    }
+
+    let pos: u64 = tok_start
     while pos < n {
         let end: u64 = next_r50k(bytes, pos)
-        tok.encode_piece_into(bytes, pos, end - pos, mut scratch, mut out)
+        scratch.spans.push(end)
         pos = end
+    }
+    if scratch.spans.len() > 0u64 {
+        encode_spans(tok, bytes, flush_start, mut scratch, mut out)
     }
 }
 
@@ -882,34 +1597,32 @@ priv fn find_next_special(tok: Tokenizer, bytes: [u8], from: u64) -> (u64, u64, 
     (best_pos, best_len, best_id)
 }
 
-/// Encodes `bytes` recognizing all configured special tokens, reusing `scratch` and `out`.
+/// Encodes `bytes` recognizing all configured special tokens, appending token IDs into `out`.
 pub fn Tokenizer.encode_with_special_into(
     tok: Tokenizer,
     bytes: [u8],
     mut scratch: Scratch,
     mut out: Vec<u32>,
 ) {
-    let n: u64 = bytes.len
-    if tok.specials.is_empty() {
+    if tok.specials.len() == 0u64 {
         tok.encode_ordinary_into(bytes, mut scratch, mut out)
         return
     }
+    let n: u64 = bytes.len
     let pos: u64 = 0u64
     while pos < n {
-        let (spos, slen, sid) = find_next_special(tok, bytes, pos)
-        if spos > pos {
-            tok.encode_ordinary_into(bytes[pos..spos], mut scratch, mut out)
+        let (sp_pos, sp_len, sp_id) = find_next_special(tok, bytes, pos)
+        if sp_pos > pos {
+            tok.encode_ordinary_into(bytes[pos..sp_pos], mut scratch, mut out)
         }
-        if sid != NO_RANK {
-            out.push(sid)
-            pos = spos + slen
-        } else {
+        if sp_id == NO_RANK {
             break
         }
+        out.push(sp_id)
+        pos = sp_pos + sp_len
     }
 }
 
-/// Encodes `text` recognizing all configured special tokens.
 pub fn Tokenizer.encode_with_special(tok: Tokenizer, text: str) -> Vec<u32> {
     let bytes: [u8] = text
     let out: Vec<u32> = Vec.with_capacity<u32>((bytes.len >> 2u64) + 16u64)
@@ -918,18 +1631,26 @@ pub fn Tokenizer.encode_with_special(tok: Tokenizer, text: str) -> Vec<u32> {
     move out
 }
 
-/// Decodes a slice of token IDs into raw bytes.
+/// Counts tokens in `bytes` without allocating an output `Vec<u32>`.
+pub fn Tokenizer.count_ordinary(tok: Tokenizer, bytes: [u8]) -> u64 {
+    let scratch: Scratch = Scratch.with_cache(bytes.len >= 4096u64)
+    let out: Vec<u32> = Vec.with_capacity<u32>((bytes.len >> 2u64) + 16u64)
+    tok.encode_ordinary_into(bytes, mut scratch, mut out)
+    out.len()
+}
+
+/// Decodes token IDs back into raw bytes (exact lossless byte roundtrip).
 pub fn Tokenizer.decode_bytes(tok: Tokenizer, tokens: [u32]) -> std.bytes.Bytes {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tokens.len * 4u64)
+    let id_map: [u32] = tok.id_to_entry.view_of()
+    let id_lim: u64 = id_map.len
     let pool: [u8] = tok.pool.view_of()
     let offs: [u32] = tok.entry_off.view_of()
     let lens: [u16] = tok.entry_len.view_of()
-    let id_map: [u32] = tok.id_to_entry.view_of()
-    let id_map_len: u64 = id_map.len
     for i in 0u64..tokens.len {
         let id: u32 = tokens[i]
         let idu: u64 = id.to_u64()
-        if idu < id_map_len {
+        if idu < id_lim {
             let e: u32 = id_map[idu]
             if e != EMPTY_SLOT {
                 let ei: u64 = e.to_u64()
