@@ -2,7 +2,7 @@
 # One-command installer for the `pulse` CLI binary from GitHub Releases.
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/shinokamix/pulse/main/install.sh | sh
-#   sh install.sh [--repo owner/pulse] [--version v0.1.0] [--dir ~/.local/bin]
+#   sh install.sh [--repo owner/pulse] [--version v0.2.0] [--dir ~/.local/bin]
 set -eu
 
 REPO="${PULSE_REPO:-shinokamix/pulse}"

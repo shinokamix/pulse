@@ -31,7 +31,7 @@
 <text x="912" y="38" text-anchor="end" class="meta">Blood vs Rust (native)</text>
 <line x1="28" y1="64" x2="912" y2="64" stroke="#1e1e1e" stroke-width="1"/>
 <line x1="486" y1="64" x2="486" y2="558" stroke="#191919" stroke-width="1"/>
-<text x="28" y="90" class="sec">1-thread vs tiktoken-rs <tspan class="unit">(MB/s ↑)</tspan></text>
+<text x="28" y="90" class="sec">1-thread vs tiktoken-rs <tspan class="unit">(MiB/s ↑)</tspan></text>
 <rect x="28" y="103" width="10" height="7" fill="#dc1f3a"/>
 <text x="43" y="110" class="legend">pulse (Blood)</text>
 <rect x="150" y="103" width="10" height="7" fill="#333230"/>
@@ -39,134 +39,134 @@
 <line x1="28" y1="124" x2="466" y2="124" stroke="#161616" stroke-width="1"/>
 <text x="28" y="150" class="lbl-enc">cl100k</text>
 <text x="82" y="150" class="lbl">english</text>
-<rect x="160" y="134" width="192.8" height="12" fill="url(#bloodGrad)"/>
-<rect x="160" y="134" width="192.8" height="12" fill="url(#bloodHatch)"/>
-<text x="359.8" y="144" class="val">113.4</text>
-<rect x="160" y="150" width="37.6" height="9" fill="#333230"/>
-<text x="204.6" y="158" class="val-dim">22.1</text>
-<text x="466" y="150" text-anchor="end" class="gain">5.1×</text>
+<rect x="160" y="134" width="189.9" height="12" fill="url(#bloodGrad)"/>
+<rect x="160" y="134" width="189.9" height="12" fill="url(#bloodHatch)"/>
+<text x="356.9" y="144" class="val">186.2</text>
+<rect x="160" y="150" width="22.2" height="9" fill="#333230"/>
+<text x="189.2" y="158" class="val-dim">21.8</text>
+<text x="466" y="150" text-anchor="end" class="gain">8.5×</text>
 <line x1="28" y1="180" x2="466" y2="180" stroke="#161616" stroke-width="1"/>
 <text x="28" y="206" class="lbl-enc">cl100k</text>
 <text x="82" y="206" class="lbl">code</text>
-<rect x="160" y="190" width="191.9" height="12" fill="url(#bloodGrad)"/>
-<rect x="160" y="190" width="191.9" height="12" fill="url(#bloodHatch)"/>
-<text x="358.9" y="200" class="val">112.9</text>
-<rect x="160" y="206" width="25.5" height="9" fill="#333230"/>
-<text x="192.5" y="214" class="val-dim">15.0</text>
-<text x="466" y="206" text-anchor="end" class="gain">7.5×</text>
+<rect x="160" y="190" width="148.6" height="12" fill="url(#bloodGrad)"/>
+<rect x="160" y="190" width="148.6" height="12" fill="url(#bloodHatch)"/>
+<text x="315.6" y="200" class="val">145.7</text>
+<rect x="160" y="206" width="15.5" height="9" fill="#333230"/>
+<text x="182.5" y="214" class="val-dim">15.2</text>
+<text x="466" y="206" text-anchor="end" class="gain">9.6×</text>
 <line x1="28" y1="236" x2="466" y2="236" stroke="#161616" stroke-width="1"/>
 <text x="28" y="262" class="lbl-enc">cl100k</text>
 <text x="82" y="262" class="lbl">russian</text>
-<rect x="160" y="246" width="58.0" height="12" fill="url(#bloodGrad)"/>
-<rect x="160" y="246" width="58.0" height="12" fill="url(#bloodHatch)"/>
-<text x="225.0" y="256" class="val">34.1</text>
-<rect x="160" y="262" width="29.4" height="9" fill="#333230"/>
-<text x="196.4" y="270" class="val-dim">17.3</text>
-<text x="466" y="262" text-anchor="end" class="gain">2.0×</text>
+<rect x="160" y="246" width="40.6" height="12" fill="url(#bloodGrad)"/>
+<rect x="160" y="246" width="40.6" height="12" fill="url(#bloodHatch)"/>
+<text x="207.6" y="256" class="val">39.8</text>
+<rect x="160" y="262" width="18.2" height="9" fill="#333230"/>
+<text x="185.2" y="270" class="val-dim">17.8</text>
+<text x="466" y="262" text-anchor="end" class="gain">2.2×</text>
 <line x1="28" y1="292" x2="466" y2="292" stroke="#161616" stroke-width="1"/>
 <text x="28" y="318" class="lbl-enc">cl100k</text>
 <text x="82" y="318" class="lbl">chinese</text>
-<rect x="160" y="302" width="36.0" height="12" fill="url(#bloodGrad)"/>
-<rect x="160" y="302" width="36.0" height="12" fill="url(#bloodHatch)"/>
-<text x="203.0" y="312" class="val">21.2</text>
-<rect x="160" y="318" width="29.1" height="9" fill="#333230"/>
-<text x="196.1" y="326" class="val-dim">17.1</text>
-<text x="466" y="318" text-anchor="end" class="gain">1.2×</text>
+<rect x="160" y="302" width="35.7" height="12" fill="url(#bloodGrad)"/>
+<rect x="160" y="302" width="35.7" height="12" fill="url(#bloodHatch)"/>
+<text x="202.7" y="312" class="val">35.0</text>
+<rect x="160" y="318" width="17.7" height="9" fill="#333230"/>
+<text x="184.7" y="326" class="val-dim">17.4</text>
+<text x="466" y="318" text-anchor="end" class="gain">2.0×</text>
 <line x1="28" y1="348" x2="466" y2="348" stroke="#161616" stroke-width="1"/>
 <text x="28" y="374" class="lbl-enc">o200k</text>
 <text x="82" y="374" class="lbl">english</text>
-<rect x="160" y="358" width="168.5" height="12" fill="url(#bloodGrad)"/>
-<rect x="160" y="358" width="168.5" height="12" fill="url(#bloodHatch)"/>
-<text x="335.5" y="368" class="val">99.1</text>
-<rect x="160" y="374" width="54.1" height="9" fill="#333230"/>
-<text x="221.1" y="382" class="val-dim">31.8</text>
-<text x="466" y="374" text-anchor="end" class="gain">3.1×</text>
+<rect x="160" y="358" width="177.8" height="12" fill="url(#bloodGrad)"/>
+<rect x="160" y="358" width="177.8" height="12" fill="url(#bloodHatch)"/>
+<text x="344.8" y="368" class="val">174.3</text>
+<rect x="160" y="374" width="33.9" height="9" fill="#333230"/>
+<text x="200.9" y="382" class="val-dim">33.2</text>
+<text x="466" y="374" text-anchor="end" class="gain">5.3×</text>
 <line x1="28" y1="404" x2="466" y2="404" stroke="#161616" stroke-width="1"/>
 <text x="28" y="430" class="lbl-enc">o200k</text>
 <text x="82" y="430" class="lbl">code</text>
-<rect x="160" y="414" width="179.3" height="12" fill="url(#bloodGrad)"/>
-<rect x="160" y="414" width="179.3" height="12" fill="url(#bloodHatch)"/>
-<text x="346.4" y="424" class="val">105.5</text>
-<rect x="160" y="430" width="39.3" height="9" fill="#333230"/>
-<text x="206.3" y="438" class="val-dim">23.1</text>
-<text x="466" y="430" text-anchor="end" class="gain">4.6×</text>
+<rect x="160" y="414" width="140.2" height="12" fill="url(#bloodGrad)"/>
+<rect x="160" y="414" width="140.2" height="12" fill="url(#bloodHatch)"/>
+<text x="307.2" y="424" class="val">137.5</text>
+<rect x="160" y="430" width="24.0" height="9" fill="#333230"/>
+<text x="191.0" y="438" class="val-dim">23.5</text>
+<text x="466" y="430" text-anchor="end" class="gain">5.8×</text>
 <line x1="28" y1="460" x2="466" y2="460" stroke="#161616" stroke-width="1"/>
 <text x="28" y="486" class="lbl-enc">o200k</text>
 <text x="82" y="486" class="lbl">russian</text>
-<rect x="160" y="470" width="53.7" height="12" fill="url(#bloodGrad)"/>
-<rect x="160" y="470" width="53.7" height="12" fill="url(#bloodHatch)"/>
-<text x="220.7" y="480" class="val">31.6</text>
-<rect x="160" y="486" width="39.6" height="9" fill="#333230"/>
-<text x="206.6" y="494" class="val-dim">23.3</text>
-<text x="466" y="486" text-anchor="end" class="gain">1.4×</text>
+<rect x="160" y="470" width="42.9" height="12" fill="url(#bloodGrad)"/>
+<rect x="160" y="470" width="42.9" height="12" fill="url(#bloodHatch)"/>
+<text x="209.9" y="480" class="val">42.1</text>
+<rect x="160" y="486" width="24.1" height="9" fill="#333230"/>
+<text x="191.1" y="494" class="val-dim">23.6</text>
+<text x="466" y="486" text-anchor="end" class="gain">1.8×</text>
 <line x1="28" y1="516" x2="466" y2="516" stroke="#161616" stroke-width="1"/>
 <text x="28" y="542" class="lbl-enc">o200k</text>
 <text x="82" y="542" class="lbl">chinese</text>
-<rect x="160" y="526" width="28.2" height="12" fill="url(#bloodGrad)"/>
-<rect x="160" y="526" width="28.2" height="12" fill="url(#bloodHatch)"/>
-<text x="195.2" y="536" class="val">16.6</text>
-<rect x="160" y="542" width="27.4" height="9" fill="#333230"/>
-<text x="194.4" y="550" class="val-dim">16.1</text>
-<text x="466" y="542" text-anchor="end" class="gain-dim">1.0×</text>
-<text x="508" y="90" class="sec">16-thread batch <tspan class="unit">(MB/s ↑)</tspan></text>
+<rect x="160" y="526" width="21.4" height="12" fill="url(#bloodGrad)"/>
+<rect x="160" y="526" width="21.4" height="12" fill="url(#bloodHatch)"/>
+<text x="188.4" y="536" class="val">21.0</text>
+<rect x="160" y="542" width="14.4" height="9" fill="#333230"/>
+<text x="181.4" y="550" class="val-dim">14.1</text>
+<text x="466" y="542" text-anchor="end" class="gain">1.5×</text>
+<text x="508" y="90" class="sec">16-thread batch <tspan class="unit">(MiB/s ↑)</tspan></text>
 <rect x="508" y="103" width="10" height="7" fill="#dc1f3a"/>
 <text x="523" y="110" class="legend">pulse (Blood)</text>
 <rect x="630" y="103" width="10" height="7" fill="#333230"/>
 <text x="645" y="110" class="legend">tiktoken-rs / HF v1.0 (Rust)</text>
 <line x1="508" y1="122" x2="912" y2="122" stroke="#161616" stroke-width="1"/>
 <text x="508" y="142" class="lbl">cl100k</text>
-<rect x="582" y="129" width="53.2" height="10" fill="url(#bloodGrad)"/>
-<rect x="582" y="129" width="53.2" height="10" fill="url(#bloodHatch)"/>
-<text x="642.2" y="138" class="val">321</text>
-<rect x="582" y="142" width="14.5" height="8" fill="#333230"/>
-<text x="603.5" y="150" class="val-dim">87 <tspan class="val-eng">tiktoken-rs</tspan></text>
-<text x="912" y="142" text-anchor="end" class="gain">3.7×</text>
+<rect x="582" y="129" width="93.6" height="10" fill="url(#bloodGrad)"/>
+<rect x="582" y="129" width="93.6" height="10" fill="url(#bloodHatch)"/>
+<text x="682.6" y="138" class="val">564</text>
+<rect x="582" y="142" width="13.8" height="8" fill="#333230"/>
+<text x="602.8" y="150" class="val-dim">83 <tspan class="val-eng">tiktoken-rs</tspan></text>
+<text x="912" y="142" text-anchor="end" class="gain">6.8×</text>
 <line x1="508" y1="158" x2="912" y2="158" stroke="#161616" stroke-width="1"/>
 <text x="508" y="178" class="lbl">o200k</text>
-<rect x="582" y="165" width="47.7" height="10" fill="url(#bloodGrad)"/>
-<rect x="582" y="165" width="47.7" height="10" fill="url(#bloodHatch)"/>
-<text x="636.7" y="174" class="val">287</text>
-<rect x="582" y="178" width="18.6" height="8" fill="#333230"/>
-<text x="607.6" y="186" class="val-dim">112 <tspan class="val-eng">tiktoken-rs</tspan></text>
-<text x="912" y="178" text-anchor="end" class="gain">2.6×</text>
+<rect x="582" y="165" width="77.0" height="10" fill="url(#bloodGrad)"/>
+<rect x="582" y="165" width="77.0" height="10" fill="url(#bloodHatch)"/>
+<text x="666.0" y="174" class="val">464</text>
+<rect x="582" y="178" width="18.1" height="8" fill="#333230"/>
+<text x="607.1" y="186" class="val-dim">109 <tspan class="val-eng">tiktoken-rs</tspan></text>
+<text x="912" y="178" text-anchor="end" class="gain">4.3×</text>
 <line x1="508" y1="194" x2="912" y2="194" stroke="#161616" stroke-width="1"/>
 <text x="508" y="214" class="lbl">gpt2</text>
-<rect x="582" y="201" width="83.7" height="10" fill="url(#bloodGrad)"/>
-<rect x="582" y="201" width="83.7" height="10" fill="url(#bloodHatch)"/>
-<text x="672.7" y="210" class="val">504</text>
-<rect x="582" y="214" width="160.3" height="8" fill="#333230"/>
-<text x="749.3" y="222" class="val-dim">966 <tspan class="val-eng">HF v1.0</tspan></text>
-<text x="912" y="214" text-anchor="end" class="gain-dim">0.52×</text>
+<rect x="582" y="201" width="133.2" height="10" fill="url(#bloodGrad)"/>
+<rect x="582" y="201" width="133.2" height="10" fill="url(#bloodHatch)"/>
+<text x="722.2" y="210" class="val">802</text>
+<rect x="582" y="214" width="143.1" height="8" fill="#333230"/>
+<text x="732.1" y="222" class="val-dim">862 <tspan class="val-eng">HF v1.0</tspan></text>
+<text x="912" y="214" text-anchor="end" class="gain-dim">0.93×</text>
 <line x1="508" y1="230" x2="912" y2="230" stroke="#161616" stroke-width="1"/>
 <text x="508" y="250" class="lbl">qwen2.5</text>
-<rect x="582" y="237" width="45.3" height="10" fill="url(#bloodGrad)"/>
-<rect x="582" y="237" width="45.3" height="10" fill="url(#bloodHatch)"/>
-<text x="634.3" y="246" class="val">273</text>
-<rect x="582" y="250" width="103.9" height="8" fill="#333230"/>
-<text x="692.9" y="258" class="val-dim">626 <tspan class="val-eng">HF v1.0</tspan></text>
-<text x="912" y="250" text-anchor="end" class="gain-dim">0.44×</text>
+<rect x="582" y="237" width="76.4" height="10" fill="url(#bloodGrad)"/>
+<rect x="582" y="237" width="76.4" height="10" fill="url(#bloodHatch)"/>
+<text x="665.4" y="246" class="val">460</text>
+<rect x="582" y="250" width="98.6" height="8" fill="#333230"/>
+<text x="687.6" y="258" class="val-dim">594 <tspan class="val-eng">HF v1.0</tspan></text>
+<text x="912" y="250" text-anchor="end" class="gain-dim">0.77×</text>
 <line x1="502" y1="274" x2="912" y2="274" stroke="#1e1e1e" stroke-width="1"/>
-<text x="508" y="296" class="sec">1-thread vs HF v1.0 <tspan class="unit">(english, MB/s ↑)</tspan></text>
+<text x="508" y="296" class="sec">1-thread vs HF v1.0 <tspan class="unit">(english, MiB/s ↑)</tspan></text>
 <rect x="508" y="309" width="10" height="7" fill="#dc1f3a"/>
 <text x="523" y="316" class="legend">pulse (Blood)</text>
 <rect x="630" y="309" width="10" height="7" fill="#333230"/>
 <text x="645" y="316" class="legend">HF v1.0 (Rust)</text>
 <line x1="508" y1="328" x2="912" y2="328" stroke="#161616" stroke-width="1"/>
 <text x="508" y="348" class="lbl">gpt2</text>
-<rect x="582" y="335" width="66.2" height="10" fill="url(#bloodGrad)"/>
-<rect x="582" y="335" width="66.2" height="10" fill="url(#bloodHatch)"/>
-<text x="655.2" y="344" class="val">123.6</text>
-<rect x="582" y="348" width="157.7" height="8" fill="#333230"/>
-<text x="746.7" y="356" class="val-dim">294.5</text>
-<text x="912" y="348" text-anchor="end" class="gain-dim">0.42×</text>
+<rect x="582" y="335" width="116.4" height="10" fill="url(#bloodGrad)"/>
+<rect x="582" y="335" width="116.4" height="10" fill="url(#bloodHatch)"/>
+<text x="705.4" y="344" class="val">217.3</text>
+<rect x="582" y="348" width="146.2" height="8" fill="#333230"/>
+<text x="735.2" y="356" class="val-dim">273.1</text>
+<text x="912" y="348" text-anchor="end" class="gain-dim">0.80×</text>
 <line x1="508" y1="364" x2="912" y2="364" stroke="#161616" stroke-width="1"/>
 <text x="508" y="384" class="lbl">qwen2.5</text>
-<rect x="582" y="371" width="56.9" height="10" fill="url(#bloodGrad)"/>
-<rect x="582" y="371" width="56.9" height="10" fill="url(#bloodHatch)"/>
-<text x="645.9" y="380" class="val">106.3</text>
-<rect x="582" y="384" width="124.4" height="8" fill="#333230"/>
-<text x="713.4" y="392" class="val-dim">232.3</text>
-<text x="912" y="384" text-anchor="end" class="gain-dim">0.46×</text>
+<rect x="582" y="371" width="96.1" height="10" fill="url(#bloodGrad)"/>
+<rect x="582" y="371" width="96.1" height="10" fill="url(#bloodHatch)"/>
+<text x="685.1" y="380" class="val">179.5</text>
+<rect x="582" y="384" width="118.7" height="8" fill="#333230"/>
+<text x="707.7" y="392" class="val-dim">221.6</text>
+<text x="912" y="384" text-anchor="end" class="gain-dim">0.81×</text>
 <line x1="502" y1="408" x2="912" y2="408" stroke="#1e1e1e" stroke-width="1"/>
 <text x="508" y="428" class="sec">vocab load <tspan class="unit">(ms ↓)</tspan></text>
 <text x="508" y="448" class="th">encoding</text>
@@ -176,26 +176,26 @@
 <text x="912" y="448" text-anchor="end" class="th">faster</text>
 <line x1="508" y1="456" x2="912" y2="456" stroke="#161616" stroke-width="1"/>
 <text x="508" y="472" class="lbl">cl100k</text>
-<text x="646" y="472" text-anchor="end" class="val">8.4 ms</text>
-<text x="734" y="472" text-anchor="end" class="val-dim">42.4 ms</text>
+<text x="646" y="472" text-anchor="end" class="val">9.1 ms</text>
+<text x="734" y="472" text-anchor="end" class="val-dim">43.0 ms</text>
 <text x="748" y="472" class="val-eng">tiktoken-rs</text>
-<text x="912" y="472" text-anchor="end" class="gain">5.0×</text>
+<text x="912" y="472" text-anchor="end" class="gain">4.7×</text>
 <line x1="508" y1="482" x2="912" y2="482" stroke="#161616" stroke-width="1"/>
 <text x="508" y="498" class="lbl">o200k</text>
-<text x="646" y="498" text-anchor="end" class="val">18.3 ms</text>
-<text x="734" y="498" text-anchor="end" class="val-dim">95.0 ms</text>
+<text x="646" y="498" text-anchor="end" class="val">20.7 ms</text>
+<text x="734" y="498" text-anchor="end" class="val-dim">97.6 ms</text>
 <text x="748" y="498" class="val-eng">tiktoken-rs</text>
-<text x="912" y="498" text-anchor="end" class="gain">5.2×</text>
+<text x="912" y="498" text-anchor="end" class="gain">4.7×</text>
 <line x1="508" y1="508" x2="912" y2="508" stroke="#161616" stroke-width="1"/>
 <text x="508" y="524" class="lbl">gpt2</text>
-<text x="646" y="524" text-anchor="end" class="val">6.1 ms</text>
-<text x="734" y="524" text-anchor="end" class="val-dim">87.1 ms</text>
+<text x="646" y="524" text-anchor="end" class="val">6.7 ms</text>
+<text x="734" y="524" text-anchor="end" class="val-dim">102.8 ms</text>
 <text x="748" y="524" class="val-eng">HF v1.0</text>
-<text x="912" y="524" text-anchor="end" class="gain">14.3×</text>
+<text x="912" y="524" text-anchor="end" class="gain">15.3×</text>
 <line x1="508" y1="534" x2="912" y2="534" stroke="#161616" stroke-width="1"/>
 <text x="508" y="550" class="lbl">qwen2.5</text>
-<text x="646" y="550" text-anchor="end" class="val">22.0 ms</text>
-<text x="734" y="550" text-anchor="end" class="val-dim">341.3 ms</text>
+<text x="646" y="550" text-anchor="end" class="val">24.5 ms</text>
+<text x="734" y="550" text-anchor="end" class="val-dim">385.5 ms</text>
 <text x="748" y="550" class="val-eng">HF v1.0</text>
-<text x="912" y="550" text-anchor="end" class="gain">15.5×</text>
+<text x="912" y="550" text-anchor="end" class="gain">15.7×</text>
 </svg>

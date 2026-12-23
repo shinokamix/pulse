@@ -13,63 +13,67 @@ assert enc.decode(enc.encode("hello world")) == "hello world"
 
 ## Performance
 
-Up to 7.5× faster than `tiktoken-rs` in single-thread, 3.7× faster in 16-thread batches, and 5–15× faster at vocab load — with zero `unsafe`.
+On `cl100k_base`, pulse reached 9.6× the throughput of `tiktoken-rs` on code and 6.8× on a 16-thread multilingual batch.
 
 ![pulse benchmarks](bench/benchmarks.svg)
 
-Measured back-to-back on an AMD Ryzen 7 7735HS (8 cores / 16 threads, Linux x86-64): native Blood (`pulse`, `--opt 3 --lto full`, 0 `unsafe`) vs native Rust (`tiktoken-rs 0.12.1` and Hugging Face `tokenizers 1.0.0`, `--release`, `lto = "fat"`), using the non-repetitive 5 MB fixtures from [`huggingface/tokbench-corpora`](https://huggingface.co/datasets/huggingface/tokbench-corpora) and a 1,000-document 20 MB multilingual batch. All numbers are median MB/s with 0 hot-path heap allocations and 100% FNV-1a token-ID parity (verified across all 16 corpus runs, all 4 batch runs, and all 198,436 valid UTF-8 tokens of `o200k_base`).
+Median of five runs on a Ryzen 7 7735HS (Linux x86-64) using four 5 MiB [tokbench corpora](https://huggingface.co/datasets/huggingface/tokbench-corpora) and a 20 MiB batch of 1,000 documents. Token counts and FNV-1a checksums matched across all 20 native workloads.
 
-WebAssembly (`pulse.wasm`, 36 KB gzipped) runs at 74.9 MB/s cold / 90.3 MB/s warm on Node.js V8 (`cl100k_base`, 5 MB `english.txt`).
+WebAssembly (38 KiB gzipped) reached 136.6 MiB/s on English text with a warm cache in Node.js 26 (`cl100k_base`).
 
 <details>
-<summary>Full tables (Native Blood vs Native Rust + Python bindings vs <code>tiktoken 0.14.0</code>)</summary>
+<summary>Full results and Python benchmarks</summary>
 
-#### Native Blood vs Native Rust (`tiktoken-rs 0.12.1`, `--release` fat LTO)
+The native benchmarks use Blood with `--opt 3 --lto full` and Rust with `--release` and fat LTO. Hugging Face uses `encode_into` for single texts and the faster of its batch API and Rayon for batches. Pulse reads vocabularies from disk. `tiktoken-rs` embeds them.
 
-| Encoding / Corpus (5 MB) | `tiktoken-rs` (Rust) | `pulse` (Blood) | Delta | Parity |
-|---|---:|---:|---:|:---:|
-| **`cl100k_base` load** | 42.4 ms (embedded) | **8.4 ms (disk)** | **5.0×** | — |
-| `cl100k_base` `english.txt` | 22.1 MB/s | **113.4 MB/s** | **5.1×** | `EXACT` |
-| `cl100k_base` `agentic-swe.txt` | 15.0 MB/s | **112.9 MB/s** | **7.5×** | `EXACT` |
-| `cl100k_base` `russian.txt` | 17.3 MB/s | **34.1 MB/s** | **2.0×** | `EXACT` |
-| `cl100k_base` `chinese.txt` | 17.1 MB/s | **21.2 MB/s** | **1.2×** | `EXACT` |
-| **`cl100k_base` 16T batch (20 MB, 1,000 docs)** | 87.3 MB/s | **320.5 MB/s** | **3.7×** | `EXACT` |
-| **`o200k_base` load** | 95.0 ms (embedded) | **18.3 ms (disk)** | **5.2×** | — |
-| `o200k_base` `english.txt` | 31.8 MB/s | **99.1 MB/s** | **3.1×** | `EXACT` |
-| `o200k_base` `agentic-swe.txt` | 23.1 MB/s | **105.5 MB/s** | **4.6×** | `EXACT` |
-| `o200k_base` `russian.txt` | 23.3 MB/s | **31.6 MB/s** | **1.4×** | `EXACT` |
-| `o200k_base` `chinese.txt` | 16.1 MB/s | **16.6 MB/s** | **1.0×** | `EXACT` |
-| **`o200k_base` 16T batch (20 MB, 1,000 docs)** | 111.9 MB/s | **287.2 MB/s** | **2.6×** | `EXACT` |
+### Native Pulse vs `tiktoken-rs 0.12.1`
 
-#### Native Blood vs Native Rust (`tokenizers 1.0.0`, `--release` fat LTO, `encode_into`)
+| Encoding | Workload | tiktoken-rs | pulse | Speedup |
+|---|---|---:|---:|---:|
+| `cl100k_base` | Load | 43.0 ms | 9.1 ms | 4.7× |
+| `cl100k_base` | `english.txt` | 21.8 MiB/s | 186.2 MiB/s | 8.5× |
+| `cl100k_base` | `agentic-swe.txt` | 15.2 MiB/s | 145.7 MiB/s | 9.6× |
+| `cl100k_base` | `russian.txt` | 17.8 MiB/s | 39.8 MiB/s | 2.2× |
+| `cl100k_base` | `chinese.txt` | 17.4 MiB/s | 35.0 MiB/s | 2.0× |
+| `cl100k_base` | 16T batch | 83.3 MiB/s | 564.1 MiB/s | 6.8× |
+| `o200k_base` | Load | 97.6 ms | 20.7 ms | 4.7× |
+| `o200k_base` | `english.txt` | 33.2 MiB/s | 174.3 MiB/s | 5.3× |
+| `o200k_base` | `agentic-swe.txt` | 23.5 MiB/s | 137.5 MiB/s | 5.8× |
+| `o200k_base` | `russian.txt` | 23.6 MiB/s | 42.1 MiB/s | 1.8× |
+| `o200k_base` | `chinese.txt` | 14.1 MiB/s | 21.0 MiB/s | 1.5× |
+| `o200k_base` | 16T batch | 109.1 MiB/s | 463.9 MiB/s | 4.3× |
 
-| Encoding / Corpus (5 MB) | `HF v1.0` (Rust) | `pulse` (Blood) | Delta | Parity |
-|---|---:|---:|---:|:---:|
-| **`gpt2` load** | 87.1 ms | **6.1 ms** | **14.3×** | — |
-| `gpt2` `english.txt` | 294.5 MB/s | 123.6 MB/s | 0.42× | `EXACT` |
-| `gpt2` `agentic-swe.txt` | 244.1 MB/s | 165.2 MB/s | 0.68× | `EXACT` |
-| `gpt2` `russian.txt` | 92.7 MB/s | 41.0 MB/s | 0.44× | `EXACT` |
-| `gpt2` `chinese.txt` | 56.8 MB/s | 38.5 MB/s | 0.68× | `EXACT` |
-| **`gpt2` 16T batch (20 MB, 1,000 docs)** | 965.7 MB/s | 504.1 MB/s | 0.52× | `EXACT` |
-| **`qwen2.5` load (7 MB JSON)** | 341.3 ms | **22.0 ms** | **15.5×** | — |
-| `qwen2.5` `english.txt` | 232.3 MB/s | 106.3 MB/s | 0.46× | `EXACT` |
-| `qwen2.5` `agentic-swe.txt` | 230.1 MB/s | 111.8 MB/s | 0.49× | `EXACT` |
-| `qwen2.5` `russian.txt` | 39.3 MB/s | 30.9 MB/s | 0.79× | `EXACT` |
-| `qwen2.5` `chinese.txt` | 31.3 MB/s | 15.2 MB/s | 0.49× | `EXACT` |
-| **`qwen2.5` 16T batch (20 MB, 1,000 docs)** | 626.1 MB/s | 272.9 MB/s | 0.44× | `EXACT` |
+### Native Pulse vs Hugging Face `tokenizers 1.0.0`
 
-#### Python vs Python (`pulse_tok` vs `tiktoken 0.14.0`, 5 MB 1T)
+| Encoding | Workload | HF v1.0 | pulse | Speedup |
+|---|---|---:|---:|---:|
+| `gpt2` | Load | 102.8 ms | 6.7 ms | 15.3× |
+| `gpt2` | `english.txt` | 273.1 MiB/s | 217.3 MiB/s | 0.80× |
+| `gpt2` | `agentic-swe.txt` | 228.8 MiB/s | 211.3 MiB/s | 0.92× |
+| `gpt2` | `russian.txt` | 89.2 MiB/s | 57.0 MiB/s | 0.64× |
+| `gpt2` | `chinese.txt` | 54.5 MiB/s | 57.9 MiB/s | 1.06× |
+| `gpt2` | 16T batch | 862.1 MiB/s | 802.3 MiB/s | 0.93× |
+| `qwen2.5` | Load | 385.5 ms | 24.5 ms | 15.7× |
+| `qwen2.5` | `english.txt` | 221.6 MiB/s | 179.5 MiB/s | 0.81× |
+| `qwen2.5` | `agentic-swe.txt` | 212.9 MiB/s | 142.1 MiB/s | 0.67× |
+| `qwen2.5` | `russian.txt` | 36.1 MiB/s | 35.8 MiB/s | 0.99× |
+| `qwen2.5` | `chinese.txt` | 26.6 MiB/s | 20.6 MiB/s | 0.78× |
+| `qwen2.5` | 16T batch | 594.1 MiB/s | 460.1 MiB/s | 0.77× |
 
-| Encoding / Corpus | `tiktoken` (`list`) | `pulse_tok` (`list`) | `pulse_tok` (`array('I')`) | `list` / `array` vs `tiktoken` |
-|---|---:|---:|---:|---:|
-| `cl100k_base` `english.txt` | 17.8 MB/s | **62.9 MB/s** | **110.6 MB/s** | **3.5× / 6.2×** |
-| `cl100k_base` `agentic-swe.txt` | 12.3 MB/s | **61.9 MB/s** | **112.6 MB/s** | **5.1× / 9.2×** |
-| `o200k_base` `english.txt` | 25.9 MB/s | **58.1 MB/s** | **97.8 MB/s** | **2.2× / 3.8×** |
-| `o200k_base` `agentic-swe.txt` | 18.7 MB/s | **59.8 MB/s** | **98.3 MB/s** | **3.2× / 5.3×** |
+### Python bindings vs `tiktoken 0.14.0`
+
+| Encoding | Corpus | tiktoken list | pulse list | pulse array |
+|---|---|---:|---:|---:|
+| `cl100k_base` | `english.txt` | 16.0 MiB/s | 64.4 MiB/s | 99.9 MiB/s |
+| `cl100k_base` | `agentic-swe.txt` | 12.6 MiB/s | 67.8 MiB/s | 141.2 MiB/s |
+| `o200k_base` | `english.txt` | 25.1 MiB/s | 71.7 MiB/s | 118.7 MiB/s |
+| `o200k_base` | `agentic-swe.txt` | 18.0 MiB/s | 65.5 MiB/s | 128.7 MiB/s |
 
 </details>
 
 ### Reproducing
+
+[Build from source](#build-from-source) first.
 
 ```bash
 python3 bench/setup_bench.py
@@ -83,14 +87,14 @@ node bench/test_wasm.mjs
 
 ### Python
 
-Prebuilt wheels (bundling `libpulse.so` / `libpulse.dylib`, no Blood compiler required) are attached to each [Release](https://github.com/shinokamix/pulse/releases):
+[Prebuilt wheels](https://github.com/shinokamix/pulse/releases) include the native library.
 
 ```bash
 # Linux x86-64
-pip install https://github.com/shinokamix/pulse/releases/download/v0.1.0/pulse_tok-0.1.0-py3-none-manylinux_2_34_x86_64.whl
+pip install https://github.com/shinokamix/pulse/releases/download/v0.2.0/pulse_tok-0.2.0-py3-none-manylinux_2_34_x86_64.whl
 
 # macOS Apple Silicon
-pip install https://github.com/shinokamix/pulse/releases/download/v0.1.0/pulse_tok-0.1.0-py3-none-macosx_15_0_arm64.whl
+pip install https://github.com/shinokamix/pulse/releases/download/v0.2.0/pulse_tok-0.2.0-py3-none-macosx_15_0_arm64.whl
 ```
 
 ### CLI
@@ -102,7 +106,7 @@ curl -fsSL https://raw.githubusercontent.com/shinokamix/pulse/main/install.sh | 
 ### Blood package
 
 ```bash
-blood pkg add github:shinokamix/pulse@v0.1.0
+blood pkg add github:shinokamix/pulse@v0.2.0
 ```
 
 ### Build from source

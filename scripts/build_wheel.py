@@ -18,7 +18,7 @@ def sha256_b64(data: bytes) -> str:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", required=True, help="Path to libpulse.so or libpulse.dylib")
-    ap.add_argument("--version", default="0.1.0", help="Package version (without leading v)")
+    ap.add_argument("--version", default="0.2.0", help="Package version (without leading v)")
     ap.add_argument("--plat", required=True, help="Wheel platform tag, e.g. manylinux_2_34_x86_64")
     ap.add_argument("--out", default="dist", help="Output directory")
     args = ap.parse_args()

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pulse-tok"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fast, zero-unsafe Byte-Level BPE tokenizer written in Blood (drop-in tiktoken & HF BPE compatible)"
 readme = "README.md"
 license = "MIT"

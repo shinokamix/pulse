@@ -11,36 +11,36 @@ import os
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_SVG = os.path.join(ROOT, "bench", "benchmarks.svg")
 
-# Verified back-to-back median metrics on AMD Ryzen 7 7735HS (16T, Linux x86-64)
+# Verified median metrics on AMD Ryzen 7 7735HS (16T, Linux x86-64)
 # Dataset: huggingface/tokbench-corpora (4x 5 MB real text + 20 MB 1,000-doc multilingual batch)
 SINGLE_THREAD_TT = [
-    ("cl100k", "english",  113.4, 22.1, "5.1×", True),
-    ("cl100k", "code",     112.9, 15.0, "7.5×", True),
-    ("cl100k", "russian",   34.1, 17.3, "2.0×", True),
-    ("cl100k", "chinese",   21.2, 17.1, "1.2×", True),
-    ("o200k",  "english",   99.1, 31.8, "3.1×", True),
-    ("o200k",  "code",     105.5, 23.1, "4.6×", True),
-    ("o200k",  "russian",   31.6, 23.3, "1.4×", True),
-    ("o200k",  "chinese",   16.6, 16.1, "1.0×", False),
+    ("cl100k", "english", 186.2, 21.8, "8.5×", True),
+    ("cl100k", "code", 145.7, 15.2, "9.6×", True),
+    ("cl100k", "russian", 39.8, 17.8, "2.2×", True),
+    ("cl100k", "chinese", 35.0, 17.4, "2.0×", True),
+    ("o200k", "english", 174.3, 33.2, "5.3×", True),
+    ("o200k", "code", 137.5, 23.5, "5.8×", True),
+    ("o200k", "russian", 42.1, 23.6, "1.8×", True),
+    ("o200k", "chinese", 21.0, 14.1, "1.5×", True),
 ]
 
 BATCH_16T = [
-    ("cl100k",   320.5,  87.3, "tiktoken-rs", "3.7×",  True),
-    ("o200k",    287.2, 111.9, "tiktoken-rs", "2.6×",  True),
-    ("gpt2",     504.1, 965.7, "HF v1.0",     "0.52×", False),
-    ("qwen2.5",  272.9, 626.1, "HF v1.0",     "0.44×", False),
+    ("cl100k", 564.1, 83.3, "tiktoken-rs", "6.8×", True),
+    ("o200k", 463.9, 109.1, "tiktoken-rs", "4.3×", True),
+    ("gpt2", 802.3, 862.1, "HF v1.0", "0.93×", False),
+    ("qwen2.5", 460.1, 594.1, "HF v1.0", "0.77×", False),
 ]
 
 SINGLE_THREAD_HF = [
-    ("gpt2",    123.6, 294.5, "0.42×"),
-    ("qwen2.5", 106.3, 232.3, "0.46×"),
+    ("gpt2", 217.3, 273.1, "0.80×"),
+    ("qwen2.5", 179.5, 221.6, "0.81×"),
 ]
 
 LOAD_MS = [
-    ("cl100k",    8.4,  42.4, "tiktoken-rs", "5.0×"),
-    ("o200k",    18.3,  95.0, "tiktoken-rs", "5.2×"),
-    ("gpt2",      6.1,  87.1, "HF v1.0",     "14.3×"),
-    ("qwen2.5",  22.0, 341.3, "HF v1.0",     "15.5×"),
+    ("cl100k", 9.1, 43.0, "tiktoken-rs", "4.7×"),
+    ("o200k", 20.7, 97.6, "tiktoken-rs", "4.7×"),
+    ("gpt2", 6.7, 102.8, "HF v1.0", "15.3×"),
+    ("qwen2.5", 24.5, 385.5, "HF v1.0", "15.7×"),
 ]
 
 
@@ -92,7 +92,7 @@ def build_svg() -> str:
     # ---------------- LEFT COLUMN: 1-thread vs tiktoken-rs (Rust) ----------------
     lx = 28
     ly = 90
-    parts.append(f'<text x="{lx}" y="{ly}" class="sec">1-thread vs tiktoken-rs <tspan class="unit">(MB/s ↑)</tspan></text>')
+    parts.append(f'<text x="{lx}" y="{ly}" class="sec">1-thread vs tiktoken-rs <tspan class="unit">(MiB/s ↑)</tspan></text>')
 
     leg_y = ly + 20
     parts.append(f'<rect x="{lx}" y="{leg_y - 7}" width="10" height="7" fill="#dc1f3a"/>')
@@ -102,7 +102,7 @@ def build_svg() -> str:
 
     bar_x = lx + 132
     bar_max_w = 204.0
-    max_1t = 120.0
+    max_1t = 200.0
     row_h = 56
     for idx, (enc, corpus, nat, tt, sp, is_win) in enumerate(SINGLE_THREAD_TT):
         ry = 132 + idx * row_h
@@ -126,7 +126,7 @@ def build_svg() -> str:
     # ---------------- RIGHT TOP: 16-thread batch ----------------
     rx = 508
     ry0 = 90
-    parts.append(f'<text x="{rx}" y="{ry0}" class="sec">16-thread batch <tspan class="unit">(MB/s ↑)</tspan></text>')
+    parts.append(f'<text x="{rx}" y="{ry0}" class="sec">16-thread batch <tspan class="unit">(MiB/s ↑)</tspan></text>')
 
     parts.append(f'<rect x="{rx}" y="{ry0 + 13}" width="10" height="7" fill="#dc1f3a"/>')
     parts.append(f'<text x="{rx + 15}" y="{ry0 + 20}" class="legend">pulse (Blood)</text>')
@@ -160,7 +160,7 @@ def build_svg() -> str:
 
     # ---------------- RIGHT MIDDLE: 1-thread vs HF v1.0 (Rust) ----------------
     ry1 = 296
-    parts.append(f'<text x="{rx}" y="{ry1}" class="sec">1-thread vs HF v1.0 <tspan class="unit">(english, MB/s ↑)</tspan></text>')
+    parts.append(f'<text x="{rx}" y="{ry1}" class="sec">1-thread vs HF v1.0 <tspan class="unit">(english, MiB/s ↑)</tspan></text>')
 
     parts.append(f'<rect x="{rx}" y="{ry1 + 13}" width="10" height="7" fill="#dc1f3a"/>')
     parts.append(f'<text x="{rx + 15}" y="{ry1 + 20}" class="legend">pulse (Blood)</text>')
