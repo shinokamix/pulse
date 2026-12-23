@@ -2,7 +2,7 @@
 
 Fast, zero-`unsafe` Byte-Level BPE tokenizer written in [Blood](https://github.com/anomalyco/blood).
 
-Compatible with OpenAI `tiktoken` (`cl100k_base`, `o200k_base`, `r50k_base`, `p50k_base`, `p50k_edit`) and Hugging Face monotonic ByteLevel BPE `tokenizer.json` (`gpt2`, `qwen2.5` — pre-normalized UTF-8).
+Compatible with OpenAI `tiktoken` (`cl100k_base`, `o200k_base`, `r50k_base`, `p50k_base`, `p50k_edit`) and Hugging Face Byte-Level BPE `tokenizer.json` (`gpt2`, `qwen2.5`).
 
 ```python
 import pulse_tok as tiktoken
@@ -13,13 +13,15 @@ assert enc.decode(enc.encode("hello world")) == "hello world"
 
 ## Installation
 
-### Python (no Blood compiler required)
+### Python
 
-Download the prebuilt platform wheel (includes `libpulse.so` / `libpulse.dylib`) from [Releases](https://github.com/shinokamix/pulse/releases):
+Prebuilt wheels (bundling `libpulse.so` / `libpulse.dylib`, no Blood compiler required) are attached to each [Release](https://github.com/shinokamix/pulse/releases):
 
 ```bash
-# Example for v0.1.0 (Linux x86-64 / macOS Apple Silicon)
+# Linux x86-64
 pip install https://github.com/shinokamix/pulse/releases/download/v0.1.0/pulse_tok-0.1.0-py3-none-manylinux_2_34_x86_64.whl
+
+# macOS Apple Silicon
 pip install https://github.com/shinokamix/pulse/releases/download/v0.1.0/pulse_tok-0.1.0-py3-none-macosx_15_0_arm64.whl
 ```
 
@@ -37,7 +39,7 @@ blood pkg add github:shinokamix/pulse@v0.1.0
 
 ### Build from source
 
-Requires [Blood](https://github.com/anomalyco/blood) `v0.0.19+` and Clang 16+ (`lld` / `wasm-ld` for WebAssembly):
+Requires [Blood](https://github.com/anomalyco/blood) `v0.0.19+` and Clang/LLVM 20+ (`lld` for WebAssembly):
 
 ```bash
 blood build pulse.main --opt 3 --lto full -o pulse
@@ -62,7 +64,7 @@ text = enc.decode(ids)
 arr = enc.encode_ordinary_array(b"Hello, world!")
 count = enc.count_ordinary("Hello, world!")
 
-# Hugging Face ByteLevel BPE tokenizer.json (gpt2, qwen2.5)
+# Hugging Face tokenizer.json (gpt2, qwen2.5)
 qwen = pulse_tok.from_hf_json("qwen25_tokenizer.json", "qwen2.5")
 ids = qwen.encode_ordinary("Привет, мир!")
 ```
@@ -87,20 +89,12 @@ pulse bench-batch cl100k_base cl100k_base.tiktoken batch_1000.jsonl 5
 
 ![pulse benchmarks](bench/benchmarks.svg)
 
-Measured back-to-back on **AMD Ryzen 7 7735HS** (8 cores / 16 threads, Linux x86-64): **Native Blood** (`pulse`, `--opt 3 --lto full`, zero `unsafe`) vs **Native Rust** (`tiktoken-rs 0.12.1` & Hugging Face `tokenizers 1.0.0`, `--release`, `lto = "fat"`, zero Python overhead) on the official non-repetitive 5 MB fixtures from [`huggingface/tokbench-corpora`](https://huggingface.co/datasets/huggingface/tokbench-corpora) plus a 1,000-document 20 MB multilingual batch. All numbers are **median MB/s** with an **FNV-1a token-ID parity gate** (`EXACT` across all 16 single-thread runs, all 4 batch runs, and all 198,436 valid UTF-8 tokens of `o200k_base`) and **0 hot-path heap allocations**.
+Measured back-to-back on an AMD Ryzen 7 7735HS (8 cores / 16 threads, Linux x86-64): native Blood (`pulse`, `--opt 3 --lto full`, 0 `unsafe`) vs native Rust (`tiktoken-rs 0.12.1` and Hugging Face `tokenizers 1.0.0`, `--release`, `lto = "fat"`), using the non-repetitive 5 MB fixtures from [`huggingface/tokbench-corpora`](https://huggingface.co/datasets/huggingface/tokbench-corpora) and a 1,000-document 20 MB multilingual batch. All numbers are median MB/s with 0 hot-path heap allocations and 100% FNV-1a token-ID parity (verified across all 16 corpus runs, all 4 batch runs, and all 198,436 valid UTF-8 tokens of `o200k_base`).
 
-| Workload (Native Blood vs Native Rust) | Rust Baseline | `pulse` (Blood) | Delta |
-|---|---|---:|---:|
-| `cl100k_base` 1T English / Code (5 MB) | `tiktoken-rs` (22.1 / 15.0 MB/s) | **113.4 / 112.9 MB/s** | **5.1× / 7.5×** |
-| `o200k_base` 1T English / Code (5 MB) | `tiktoken-rs` (31.8 / 23.1 MB/s) | **99.1 / 105.5 MB/s** | **3.1× / 4.6×** |
-| `cl100k_base` / `o200k_base` 16T batch (20 MB) | `tiktoken-rs` (87.3 / 111.9 MB/s) | **320.5 / 287.2 MB/s** | **3.7× / 2.6×** |
-| `gpt2` / `qwen2.5` 1T English (5 MB) | `HF v1.0` (294.5 / 232.3 MB/s) | **123.6 / 106.3 MB/s** | 0.42× / 0.46× |
-| `gpt2` / `qwen2.5` 16T batch (20 MB) | `HF v1.0` (965.7 / 626.1 MB/s) | **504.1 / 272.9 MB/s** | 0.52× / 0.44× |
-| Vocab load (`cl100k` / `o200k` / `gpt2` / `qwen2.5`) | 42.4 / 95.0 / 87.1 / 341.3 ms | **8.4 / 18.3 / 6.1 / 22.0 ms** | **5.0× – 15.5×** |
-| WebAssembly (`pulse.wasm`, Node.js V8, 5 MB) | `tiktoken-rs` native (22.1 MB/s) | **74.9 cold / 90.3 warm MB/s** | **36 KB gzip** |
+WebAssembly (`pulse.wasm`, 36 KB gzipped) runs at 74.9 MB/s cold / 90.3 MB/s warm on Node.js V8 (`cl100k_base`, 5 MB `english.txt`).
 
 <details>
-<summary><b>Full breakdown: Native Blood vs Native Rust + Python bindings vs <code>tiktoken 0.14.0</code></b></summary>
+<summary>Full tables (Native Blood vs Native Rust + Python bindings vs <code>tiktoken 0.14.0</code>)</summary>
 
 #### Native Blood vs Native Rust (`tiktoken-rs 0.12.1`, `--release` fat LTO)
 
@@ -150,21 +144,12 @@ Measured back-to-back on **AMD Ryzen 7 7735HS** (8 cores / 16 threads, Linux x86
 ### Reproducing
 
 ```bash
-python3 bench/setup_bench.py                           # downloads official vocabs & huggingface/tokbench-corpora
-python3 bench/verify_parity.py                         # 198k o200k vocab + 126 MB parity + 8-thread stress
-(cd bench/rust_bench && cargo run --release)           # Native Rust baseline (tiktoken-rs 0.12.1 + tokenizers 1.0.0)
-python3 bench/compare_all.py                           # Python + Native Blood median benchmark
-node bench/test_wasm.mjs                               # V8 WebAssembly cold/warm benchmark
+python3 bench/setup_bench.py
+python3 bench/verify_parity.py
+(cd bench/rust_bench && cargo run --release)
+python3 bench/compare_all.py
+node bench/test_wasm.mjs
 ```
-
-## Bindings & Targets
-
-| Target | Artifact | Status |
-|---|---|---|
-| Blood / CLI | `pulse` | ✅ |
-| Python | `pulse_tok` (`libpulse.so` / `.dylib`) | ✅ |
-| C / C++ / FFI | `libpulse.so` + `pulse.h` | ✅ |
-| WebAssembly | `pulse.wasm` (36 KB gzipped) | ✅ |
 
 ## License
 

@@ -33,13 +33,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Clang 18+ and lld (Linux)
+      - name: Install Clang 23 and lld (Linux)
         if: runner.os == 'Linux'
         run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | \
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | \
+            sudo tee /etc/apt/sources.list.d/apt-llvm-23.list >/dev/null
           sudo apt-get update
-          sudo apt-get install -y clang lld
-          clang --version
-          wasm-ld --version
+          sudo apt-get install -y --no-install-recommends clang-23 lld-23
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=/usr/lib/llvm-23/bin/clang" >> "$GITHUB_ENV"
+          echo "BLOOD_WASM_LD=/usr/lib/llvm-23/bin/wasm-ld" >> "$GITHUB_ENV"
+          /usr/lib/llvm-23/bin/clang --version
+          /usr/lib/llvm-23/bin/wasm-ld --version
 
       - name: Install Blood
         run: |
